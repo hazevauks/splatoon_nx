@@ -296,6 +296,7 @@ SNX_HLE("coreinit", OSPanic) {
     const char* fmt = hle::ArgPtr<const char>(cpu, 2);
     SNX_ERROR("guest", "OSPanic %s:%u: %s", file ? file : "?", hle::ArgU32(cpu, 1),
               fmt ? FormatGuest(fmt, cpu, 6).c_str() : "");
+    hle::LogGuestBacktrace(cpu);
     svcBreak(BreakReason_Panic, 0, 0);
 }
 

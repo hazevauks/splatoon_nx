@@ -55,6 +55,7 @@ FunctionTable& Table() {
 
 [[noreturn]] void GuestFault(const char* what, uint32_t addr, const CPUState* cpu) {
     SNX_ERROR("cpu", "%s 0x%08x (lr=0x%08x r1=0x%08x r3=0x%08x)", what, addr, cpu->lr, cpu->r[1], cpu->r[3]);
+    splatnx::hle::LogGuestBacktrace(cpu);
     std::abort();
 }
 

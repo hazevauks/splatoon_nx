@@ -56,6 +56,11 @@ void CallGuest(GuestCPU* cpu, uint32_t addr);
 /// (MEMAllocFromDefaultHeap & co).
 uint32_t MakeHostThunk(HleFn fn);
 
+/// Log the guest call stack by walking the PowerPC back chain from r1
+/// (saved LR at back_chain + 4). Recompiled code keeps real stack frames in
+/// guest memory, so this works for crashes inside game code as well.
+void LogGuestBacktrace(const GuestCPU* cpu);
+
 // --- Argument helpers ------------------------------------------------------
 inline uint32_t ArgU32(const GuestCPU* c, int i) { return c->r[3 + i]; }
 inline int32_t ArgS32(const GuestCPU* c, int i) { return int32_t(c->r[3 + i]); }

@@ -333,6 +333,35 @@ SNX_HLE("gx2", GX2SetAlphaTest) {
     });
 }
 
+// void GX2SetStencilMask(maskFront, writeMaskFront, refFront, maskBack, writeMaskBack, refBack)
+// DB_STENCILREFMASK[_BF]: STENCILREF 7:0, STENCILMASK 15:8, STENCILWRITEMASK 23:16
+SNX_HLE("gx2", GX2SetStencilMask) {
+    auto pack = [&](int first) {
+        return (hle::ArgU32(cpu, first + 2) & 0xFF) | ((hle::ArgU32(cpu, first) & 0xFF) << 8) |
+               ((hle::ArgU32(cpu, first + 1) & 0xFF) << 16);
+    };
+    const uint32_t front = pack(0), back = pack(3);
+    Emit([&](Writer& w) {
+        w.SetContextReg(reg::DB_STENCILREFMASK, front);
+        w.SetContextReg(reg::DB_STENCILREFMASK_BF, back);
+    });
+}
+
+// void GX2SetAlphaToMask(BOOL enable, GX2AlphaToMaskMode mode)
+// DB_ALPHA_TO_MASK: ENABLE bit 0, OFFSET0..3 in 2-bit fields from bit 8. Mode 0 is
+// non-dithered (all offsets 2); modes 1-4 rotate one dither pattern by 0/90/180/270°.
+SNX_HLE("gx2", GX2SetAlphaToMask) {
+    static constexpr uint32_t kDither[4] = {3, 1, 0, 2};
+    const uint32_t mode = hle::ArgU32(cpu, 1);
+    uint32_t v = hle::ArgU32(cpu, 0) ? 1u : 0u;
+    for (uint32_t i = 0; i < 4; ++i) {
+        const uint32_t offset = (mode == 0 || mode > 4) ? 2u : kDither[(i + mode - 1) & 3];
+        v |= offset << (8 + 2 * i);
+    }
+    if (mode != 0) v |= 1u << 16;   // OFFSET_ROUND
+    Emit([&](Writer& w) { w.SetContextReg(reg::DB_ALPHA_TO_MASK, v); });
+}
+
 // void GX2SetBlendConstantColor(float r, g, b, a)
 SNX_HLE("gx2", GX2SetBlendConstantColor) {
     const uint32_t c[4] = {F2U(hle::ArgF32(cpu, 0)), F2U(hle::ArgF32(cpu, 1)), F2U(hle::ArgF32(cpu, 2)),

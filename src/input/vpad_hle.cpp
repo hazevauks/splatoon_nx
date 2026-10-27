@@ -145,4 +145,28 @@ SNX_HLE("padscore", WPADIsMplsAttached) { hle::Return(cpu, uint32_t(-1)); }
 SNX_HLE("padscore", WPADGetBatteryLevel) { hle::Return(cpu, 4); }
 SNX_HLE("padscore", WPADCanSendStreamData) { hle::Return(cpu, 0); }
 
+// Wii Remote / MotionPlus configuration. No Wii Remote is ever connected
+// (WPADProbe above), so these only need to accept the call.
+SNX_HLE("padscore", KPADSetMplsWorkarea) {}
+SNX_HLE("padscore", KPADSetPosParam) {}
+SNX_HLE("padscore", KPADEnableStickCrossClamp) {}
+SNX_HLE("padscore", KPADEnableDPD) {}
+SNX_HLE("padscore", KPADDisableDPD) {}
+SNX_HLE("padscore", KPADEnableMpls) {}
+SNX_HLE("padscore", KPADDisableMpls) {}
+SNX_HLE("padscore", KPADGetMplsZeroDriftMode) { hle::Return(cpu, 0); }   // KPAD_MPLS_ZERODRIFT_LOOSE
+SNX_HLE("padscore", KPADSetMplsZeroDriftMode) {}
+SNX_HLE("padscore", KPADSetMplsDirection) {}
+SNX_HLE("padscore", KPADEnableMplsDirRevise) {}
+SNX_HLE("padscore", KPADDisableMplsDirRevise) {}
+SNX_HLE("padscore", KPADSetMplsDirReviseBase) {}
+SNX_HLE("padscore", KPADSetMplsDirReviseParam) {}
+SNX_HLE("padscore", KPADEnableMplsDpdRevise) {}
+SNX_HLE("padscore", KPADDisableMplsDpdRevise) {}
+SNX_HLE("padscore", KPADSetMplsDpdReviseParam) {}
+SNX_HLE("padscore", WPADControlMotor) {}
+SNX_HLE("padscore", WPADIsMotorEnabled) { hle::Return(cpu, 0); }
+SNX_HLE("padscore", WPADEnableURCC) {}
+SNX_HLE("padscore", WPADDisconnect) {}
+
 } // namespace splatnx::input

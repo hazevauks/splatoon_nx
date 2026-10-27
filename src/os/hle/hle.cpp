@@ -153,6 +153,18 @@ void CallGuest(GuestCPU* cpu, uint32_t addr) {
     splatnx_guest_call(cpu, addr);
 }
 
+void LogGuestBacktrace(const GuestCPU* cpu) {
+    SNX_ERROR("guest", "backtrace: lr=0x%08x r1=0x%08x", cpu->lr, cpu->r[1]);
+    uint32_t sp = cpu->r[1];
+    for (int depth = 0; depth < 32; ++depth) {
+        if (sp & 3 || !os::Mem().IsCommitted(sp, 8)) break;
+        const uint32_t next = os::Mem().Read<uint32_t>(sp);
+        if (next <= sp || next & 3 || !os::Mem().IsCommitted(next, 8)) break;
+        SNX_ERROR("guest", "  #%02d 0x%08x", depth, os::Mem().Read<uint32_t>(next + 4));
+        sp = next;
+    }
+}
+
 } // namespace splatnx::hle
 
 // ---------------------------------------------------------------------------
