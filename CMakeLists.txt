@@ -96,6 +96,7 @@ if(SPLATNX_SWITCH)
         src/os/coreinit/os_thread.cpp
         src/os/coreinit/os_sync.cpp
         src/os/coreinit/os_time.cpp
+        src/os/coreinit/os_dynload.cpp
         src/os/coreinit/coreinit_memory.cpp
         src/os/coreinit/coreinit_fs.cpp
         # GX2 -> deko3d

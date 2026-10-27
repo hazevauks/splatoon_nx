@@ -303,6 +303,13 @@ SNX_HLE("gx2", GX2SetPolygonControl) {
     Emit([&](Writer& w) { w.SetContextReg(reg::PA_SU_SC_MODE_CNTL, v); });
 }
 
+// void GX2SetPolygonControlReg(const GX2PolygonControlReg*) — { u32 pa_su_sc_mode_cntl; }
+SNX_HLE("gx2", GX2SetPolygonControlReg) {
+    if (!hle::ArgU32(cpu, 0)) return;
+    const uint32_t v = Mem().Read<uint32_t>(hle::ArgU32(cpu, 0));
+    Emit([&](Writer& w) { w.SetContextReg(reg::PA_SU_SC_MODE_CNTL, v); });
+}
+
 SNX_HLE("gx2", GX2SetCullOnlyControl) {
     const uint32_t v = (hle::ArgU32(cpu, 1) ? 1u : 0u) | (hle::ArgU32(cpu, 2) ? 2u : 0u) |
                        ((hle::ArgU32(cpu, 0) & 1) << 2);
@@ -403,6 +410,29 @@ SNX_HLE("gx2", GX2SetFetchShader) {
 }
 
 SNX_HLE("gx2", GX2SetGeometryShader) {}   // Splatoon: unused at runtime as far as known (verify)
+
+// Register usage queries. Word 0 of every GX2*Shader struct is its
+// SQ_PGM_RESOURCES_{VS,PS,GS}: NUM_GPRS 7:0, STACK_SIZE 15:8.
+namespace {
+uint32_t ShaderResources(const GuestCPU* cpu) {
+    const uint32_t shader = hle::ArgU32(cpu, 0);
+    return shader ? Mem().Read<uint32_t>(shader) : 0;
+}
+} // namespace
+SNX_HLE("gx2", GX2GetVertexShaderGPRs) { hle::Return(cpu, ShaderResources(cpu) & 0xFF); }
+SNX_HLE("gx2", GX2GetVertexShaderStackEntries) { hle::Return(cpu, (ShaderResources(cpu) >> 8) & 0xFF); }
+SNX_HLE("gx2", GX2GetPixelShaderGPRs) { hle::Return(cpu, ShaderResources(cpu) & 0xFF); }
+SNX_HLE("gx2", GX2GetPixelShaderStackEntries) { hle::Return(cpu, (ShaderResources(cpu) >> 8) & 0xFF); }
+SNX_HLE("gx2", GX2GetGeometryShaderGPRs) { hle::Return(cpu, ShaderResources(cpu) & 0xFF); }
+SNX_HLE("gx2", GX2GetGeometryShaderStackEntries) { hle::Return(cpu, (ShaderResources(cpu) >> 8) & 0xFF); }
+
+// Geometry-shader ring buffers (ESGS / GSVS) only exist on Latte; the game
+// allocates them, so report a plausible size (4 dwords per item x 4096
+// items, not bit-exact) and ignore the buffers.
+SNX_HLE("gx2", GX2CalcGeometryShaderInputRingBufferSize) { hle::Return(cpu, hle::ArgU32(cpu, 0) * 4 * 0x1000); }
+SNX_HLE("gx2", GX2CalcGeometryShaderOutputRingBufferSize) { hle::Return(cpu, hle::ArgU32(cpu, 0) * 4 * 0x1000); }
+SNX_HLE("gx2", GX2SetGeometryShaderInputRingBuffer) {}
+SNX_HLE("gx2", GX2SetGeometryShaderOutputRingBuffer) {}
 SNX_HLE("gx2", GX2SetShaderModeEx) {}
 
 // uint32 GX2CalcFetchShaderSizeEx(uint32 attribCount, GX2FetchShaderType, GX2TessellationMode)

@@ -56,6 +56,12 @@ void CallGuest(GuestCPU* cpu, uint32_t addr);
 /// (MEMAllocFromDefaultHeap & co).
 uint32_t MakeHostThunk(HleFn fn);
 
+/// Guest address of an RPL export for OSDynLoad_FindExport: a named host
+/// thunk for functions (the logging stub when unimplemented, so the log
+/// still names it), or a word holding a registered data import's value.
+/// Returns 0 for unknown data exports. Stable per module.symbol.
+uint32_t ExportAddress(std::string_view module, std::string_view symbol, bool is_data);
+
 /// Log the guest call stack by walking the PowerPC back chain from r1
 /// (saved LR at back_chain + 4). Recompiled code keeps real stack frames in
 /// guest memory, so this works for crashes inside game code as well.

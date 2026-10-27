@@ -29,6 +29,7 @@ struct Registry {
     std::unordered_map<std::string, uint32_t> data_imports;   // module.symbol -> variable value
     std::unordered_map<uint32_t, HleFn> by_address;          // import stubs + host thunks
     std::unordered_map<uint32_t, std::string> stub_names;    // for diagnostics
+    std::unordered_map<std::string, uint32_t> export_thunks; // OSDynLoad_FindExport results
     std::unordered_set<std::string> warned;
 };
 
@@ -137,6 +138,33 @@ uint32_t MakeHostThunk(HleFn fn) {
     std::unique_lock lock(r.mutex);
     r.by_address[addr] = fn;
     return addr;
+}
+
+uint32_t ExportAddress(std::string_view module, std::string_view symbol, bool is_data) {
+    auto& r = R();
+    const std::string key = Key(module, symbol);
+    uint32_t data_value = 0;
+    {
+        std::shared_lock lock(r.mutex);
+        if (auto it = r.export_thunks.find(key); it != r.export_thunks.end()) return it->second;
+        if (is_data) {
+            auto it = r.data_imports.find(key);
+            if (it == r.data_imports.end()) return 0;
+            data_value = it->second;
+        }
+    }
+    uint32_t addr;
+    if (is_data) {
+        // The variable itself: a word in the runtime region holding its value.
+        addr = os::Mem().RuntimeAlloc(4, 4);
+        if (addr) os::Mem().Write<uint32_t>(addr, data_value);
+    } else {
+        addr = MakeHostThunk(FindOrStub(module, symbol));
+    }
+    if (!addr) return 0;
+    std::unique_lock lock(r.mutex);
+    r.stub_names[addr] = key;
+    return r.export_thunks.emplace(key, addr).first->second;   // a racing duplicate just leaks 8 bytes
 }
 
 void CallGuest(GuestCPU* cpu, uint32_t addr) {

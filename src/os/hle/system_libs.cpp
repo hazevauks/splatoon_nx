@@ -11,7 +11,9 @@
 #include <switch.h>
 
 #include <atomic>
+#include <cstdio>
 #include <cstring>
+#include <string_view>
 
 namespace splatnx::os {
 
@@ -39,6 +41,9 @@ SNX_HLE("coreinit", OSEnableHomeButtonMenu) {}
 // Returning to the Wii U menu = exit the NRO.
 SNX_HLE("sysapp", SYSLaunchMenu) { g_exit_requested = true; }
 SNX_HLE("sysapp", SYSRelaunchTitle) { g_exit_requested = true; }
+// uint64 _SYSGetSystemApplicationTitleId(SysAppIndex) — no system apps to jump to.
+// Explicit because the generic stub would leave r4 (low word) undefined.
+SNX_HLE("sysapp", _SYSGetSystemApplicationTitleId) { hle::Return64(cpu, 0); }
 
 // OSSystemInfo { u32 busClockSpeed, coreClockSpeed; OSTime baseTime; ... } — 0x20
 SNX_HLE("coreinit", OSGetSystemInfo) {
@@ -91,6 +96,89 @@ SNX_HLE("coreinit", MCP_GetSysProdSettings) {
     hle::Return(cpu, 0);
 }
 
+// --- UC (system configuration) -------------------------------------------------
+// UCSysConfig { char name[64]; u32 access; u32 dataType; s32 error; u32 dataSize; void* data; } — 0x54
+namespace {
+constexpr uint32_t kUcLanguageEnglish = 1;   // 0 JPN, 1 ENG, 2 FRA, 3 GER, 4 ITA, 5 SPA, ...
+constexpr uint32_t kUcCountryUsa = 49;       // Wii/Cafe country code
+
+uint32_t UcValue(std::string_view name) {
+    if (name == "cafe.language") return kUcLanguageEnglish;
+    if (name == "cafe.cntry_reg") return kUcCountryUsa;
+    // Everything else (parental controls p_acctN.*, ...) reads as 0 = no restriction.
+    return 0;
+}
+} // namespace
+
+SNX_HLE("coreinit", UCOpen) { hle::Return(cpu, 1); }   // handle >= 0
+SNX_HLE("coreinit", UCClose) { hle::Return(cpu, 0); }
+
+// UCError UCReadSysConfig(int32 handle, uint32 count, UCSysConfig* settings)
+SNX_HLE("coreinit", UCReadSysConfig) {
+    const uint32_t count = hle::ArgU32(cpu, 1);
+    const uint32_t settings = hle::ArgU32(cpu, 2);
+    for (uint32_t i = 0; settings && i < count; ++i) {
+        const uint32_t e = settings + i * 0x54;
+        const std::string_view name(Mem().Ptr<const char>(e), strnlen(Mem().Ptr<const char>(e), 64));
+        const uint32_t size = Mem().Read<uint32_t>(e + 0x4C);
+        const uint32_t data = Mem().Read<uint32_t>(e + 0x50);
+        const uint32_t value = UcValue(name);
+        if (data && size) {
+            std::memset(Mem().Ptr<uint8_t>(data), 0, size);
+            if (size == 1) Mem().Write<uint8_t>(data, uint8_t(value));
+            else if (size == 2) Mem().Write<uint16_t>(data, uint16_t(value));
+            else if (size >= 4) Mem().Write<uint32_t>(data, value);
+        }
+        Mem().Write<int32_t>(e + 0x48, 0);
+    }
+    hle::Return(cpu, 0);
+}
+
+// --- nn_act: one local, offline account in slot 1 --------------------------------
+// nn::Result success is 0. Network-account queries report "no NNID".
+namespace {
+constexpr uint32_t kActSlot = 1;
+constexpr uint64_t kTransferableId = 0x53504C41544E5831ull;   // fixed, non-zero ("SPLATNX1")
+} // namespace
+
+SNX_HLE("nn_act", Initialize__Q2_2nn3actFv) { hle::Return(cpu, 0); }
+SNX_HLE("nn_act", Finalize__Q2_2nn3actFv) { hle::Return(cpu, 0); }
+SNX_HLE("nn_act", GetSlotNo__Q2_2nn3actFv) { hle::Return(cpu, kActSlot); }
+SNX_HLE("nn_act", IsSlotOccupied__Q2_2nn3actFUc) { hle::Return(cpu, hle::ArgU32(cpu, 0) == kActSlot); }
+SNX_HLE("nn_act", IsNetworkAccount__Q2_2nn3actFv) { hle::Return(cpu, 0); }
+SNX_HLE("nn_act", HasNfsAccount__Q2_2nn3actFv) { hle::Return(cpu, 0); }
+SNX_HLE("nn_act", GetPrincipalId__Q2_2nn3actFv) { hle::Return(cpu, 0); }
+SNX_HLE("nn_act", GetSimpleAddressId__Q2_2nn3actFv) { hle::Return(cpu, 0); }
+SNX_HLE("nn_act", GetUtcOffset__Q2_2nn3actFv) { hle::Return64(cpu, 0); }
+// Result GetTransferableIdEx(uint64* out, uint32 uniqueId, uint8 slot)
+SNX_HLE("nn_act", GetTransferableIdEx__Q2_2nn3actFPULUiUc) {
+    if (hle::ArgU32(cpu, 0)) Mem().Write<uint64_t>(hle::ArgU32(cpu, 0), kTransferableId ^ hle::ArgU32(cpu, 1));
+    hle::Return(cpu, 0);
+}
+// Result GetParentalControlSlotNoEx(uint8* out, uint8 slot)
+SNX_HLE("nn_act", GetParentalControlSlotNoEx__Q2_2nn3actFPUcUc) {
+    if (hle::ArgU32(cpu, 0)) Mem().Write<uint8_t>(hle::ArgU32(cpu, 0), uint8_t(kActSlot));
+    hle::Return(cpu, 0);
+}
+// Result GetCountry(char out[3])
+SNX_HLE("nn_act", GetCountry__Q2_2nn3actFPc) {
+    if (hle::ArgU32(cpu, 0)) std::memcpy(Mem().Ptr<char>(hle::ArgU32(cpu, 0)), "US", 3);
+    hle::Return(cpu, 0);
+}
+// Result GetMiiName(char16_t out[11]) — UTF-16BE
+SNX_HLE("nn_act", GetMiiName__Q2_2nn3actFPw) {
+    if (const uint32_t out = hle::ArgU32(cpu, 0)) {
+        constexpr char kName[] = "Player";
+        for (uint32_t i = 0; i < sizeof(kName); ++i) Mem().Write<uint16_t>(out + 2 * i, uint16_t(kName[i]));
+    }
+    hle::Return(cpu, 0);
+}
+// Result GetUuid(ACTUuid* out) — 16 bytes
+SNX_HLE("nn_act", GetUuid__Q2_2nn3actFP7ACTUuid) {
+    if (const uint32_t out = hle::ArgU32(cpu, 0)) std::memcpy(Mem().Ptr<char>(out), "splatoon_nx_uuid", 16);
+    hle::Return(cpu, 0);
+}
+
 // --- Loader / exceptions / save --------------------------------------------------
 // OSDynLoad_Error OSDynLoad_GetLoaderHeapStatistics(OSDynLoad_LoaderHeapStatistics* out)
 // { codeHeapUsed, unk, codeHeapFree, codeHeapLargestFree, dataHeapUsed, unk } — the
@@ -108,6 +196,31 @@ SNX_HLE("coreinit", OSSetExceptionCallbackEx) { hle::Return(cpu, 0); }
 
 // The save volume is mounted by the VFS at /vol/save (sdmc:/switch/splatoon_nx/save).
 SNX_HLE("nn_save", SAVEInit) { hle::Return(cpu, 0); }
+
+// SAVEStatus SAVEGetShared{DataTitle,SaveData}Path(uint64 titleId, const char* dir, char* buf, uint32 size)
+// Paths into other titles' storage (system shared data). Nothing is mounted
+// there, so the game's later FSOpen* calls fail with "not found", as on a
+// console without that title.
+namespace {
+void SharedPath(GuestCPU* cpu, const char* fmt) {
+    const uint64_t title = hle::ArgU64(cpu, 0);
+    const char* dir = hle::ArgPtr<const char>(cpu, 2);
+    const uint32_t buf = hle::ArgU32(cpu, 3);
+    const uint32_t size = hle::ArgU32(cpu, 4);
+    if (!buf || !size) {
+        hle::Return(cpu, uint32_t(-1));
+        return;
+    }
+    std::snprintf(Mem().Ptr<char>(buf), size, fmt, uint32_t(title >> 32), uint32_t(title), dir ? dir : "");
+    hle::Return(cpu, 0);
+}
+} // namespace
+SNX_HLE("nn_save", SAVEGetSharedDataTitlePath) {
+    SharedPath(cpu, "/vol/storage_mlc01/sys/title/%08x/%08x/content/%s");
+}
+SNX_HLE("nn_save", SAVEGetSharedSaveDataPath) {
+    SharedPath(cpu, "/vol/storage_mlc01/usr/save/%08x/%08x/user/common/%s");
+}
 
 // --- Hardware registers / drivers ----------------------------------------------
 // Latte/Espresso MMIO does not exist on the Switch: reads return 0, writes are
