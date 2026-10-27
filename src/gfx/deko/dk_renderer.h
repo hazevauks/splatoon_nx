@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: MIT
+// deko3d backend for the Latte/GX2 command stream.
+//
+// Frame model
+//   * Two frames in flight. Each frame owns a slice of the command memory and
+//     of the upload ring, and a fence; BeginFrame waits on that fence.
+//   * The game renders into its own color buffers (surface cache: guest image
+//     address -> DkImage). GX2CopyColorBufferToScanBuffer blits them into the
+//     TV (1280x720) or DRC (854x480) scan images.
+//   * GX2SwapScanBuffers composites TV + DRC into the swapchain image according
+//     to the GamePad-screen layout (input/gamepad_screen.h) and presents.
+//
+// What is still bring-up level (see docs/architecture.md, "GPU roadmap"):
+//   textures (detiling + descriptor sets), surface allocator (bump only),
+//   vertex/uniform buffer caching (re-uploaded per draw), MSAA, stream-out.
+#pragma once
+
+#include "gfx/deko/shader_cache.h"
+#include "gfx/gx2/gx2_state.h"
+
+#include <deko3d.h>
+
+#include <array>
+#include <functional>
+#include <memory>
+#include <unordered_map>
+
+namespace splatnx::gfx {
+
+/// Where the TV and DRC images go on the Switch screen (pixels, top-left origin).
+struct CompositeLayout {
+    struct Rect {
+        uint32_t x = 0, y = 0, w = 0, h = 0;
+    };
+    bool tv_visible = true;
+    Rect tv{0, 0, 1280, 720};
+    bool drc_visible = false;
+    Rect drc{};
+    bool drc_on_top = true;   // false: TV drawn last (TV as picture-in-picture over DRC)
+    // Virtual touch cursor (docked map mode), framebuffer pixels.
+    bool cursor_visible = false;
+    uint32_t cursor_x = 0, cursor_y = 0;
+};
+
+struct RendererStats {
+    uint32_t frames = 0, draws = 0, draws_skipped = 0, clears = 0, scan_copies = 0;
+};
+
+class DkRenderer final : public gx2::GpuBackend {
+public:
+    static constexpr uint32_t kFbWidth = 1280, kFbHeight = 720;
+    static constexpr uint32_t kTvWidth = 1280, kTvHeight = 720;
+    static constexpr uint32_t kDrcWidth = 854, kDrcHeight = 480;
+
+    DkRenderer() = default;
+    ~DkRenderer() override;
+
+    bool Init(const std::string& shader_cache_path, const std::string& harvest_path);
+    void Shutdown();
+
+    void SetLayoutProvider(std::function<CompositeLayout()> provider) { layout_provider_ = std::move(provider); }
+    void SetDebugDrawMissing(bool enable) { debug_draw_missing_ = enable && fallback_loaded_; }
+    [[nodiscard]] const RendererStats& Stats() const { return stats_; }
+
+    /// Bootstrap/testing helper: fill a scan image with a solid colour.
+    void FillScanBuffer(gx2::ScanTarget target, float r, float g, float b);
+
+    // --- gx2::GpuBackend ---------------------------------------------------
+    void Draw(const gx2::GpuState& state, const gx2::DrawCall& draw, const gx2::FetchLayout* fetch) override;
+    void ClearColor(const gx2::ColorBuffer& cb, const float rgba[4]) override;
+    void ClearDepthStencil(const gx2::DepthBuffer& db, uint32_t flags, float depth, uint8_t stencil) override;
+    void CopyToScanBuffer(const gx2::ColorBuffer& cb, gx2::ScanTarget target) override;
+    void SwapScanBuffers() override;
+    void Invalidate(uint32_t mode, uint32_t addr, uint32_t size) override;
+
+private:
+    struct Surface {
+        DkImage image;
+        DkImageFormat format;
+        uint32_t width, height;
+    };
+
+    struct UploadAlloc {
+        void* cpu;
+        DkGpuAddr gpu;
+    };
+
+    static void CmdBufAddMem(void* userdata, DkCmdBuf cmdbuf, size_t min_req_size);
+
+    void BeginFrameIfNeeded();
+    bool CreateImage(DkImage& out, uint32_t w, uint32_t h, DkImageFormat fmt, uint32_t flags);
+    Surface* GetSurface(uint32_t guest_addr, uint32_t width, uint32_t height, uint32_t gx2_format);
+    UploadAlloc Upload(uint32_t size, uint32_t align);
+    void BindTargets(const gx2::GpuState& state);
+    void ApplyFixedFunction(const gx2::GpuState& state);
+    void BindUniformBlocks(const gx2::GpuState& state, DkStage stage, uint32_t resource_base);
+    bool SetupVertexInput(const gx2::GpuState& state, const gx2::FetchLayout& fetch);
+
+    DkDevice device_ = nullptr;
+    DkQueue queue_ = nullptr;
+    DkCmdBuf cmdbuf_ = nullptr;
+    DkSwapchain swapchain_ = nullptr;
+
+    DkMemBlock fb_mem_ = nullptr;          // swapchain + scan images
+    DkMemBlock surface_mem_ = nullptr;     // game render targets (bump allocated)
+    DkMemBlock cmd_mem_ = nullptr;         // command memory, split per frame
+    DkMemBlock upload_mem_ = nullptr;      // per-frame upload ring (vertex/index/uniform)
+
+    std::array<DkImage, 2> framebuffers_{};
+    DkImage tv_image_{}, drc_image_{};
+
+    uint32_t surface_used_ = 0, surface_size_ = 0;
+    std::unordered_map<uint32_t, std::unique_ptr<Surface>> surfaces_;
+
+    static constexpr uint32_t kCmdChunk = 64 * 1024;
+    uint32_t cmd_size_ = 0, cmd_cursor_ = 0;          // within the current frame's half
+    uint32_t upload_size_ = 0, upload_cursor_ = 0;    // within the current frame's half
+
+    std::array<DkFence, 2> fences_{};
+    std::array<bool, 2> fence_pending_{};   // fence signalled at least once
+    uint32_t frame_slot_ = 0;
+    bool in_frame_ = false;
+    bool targets_dirty_ = true;
+
+    std::unique_ptr<ShaderCache> shaders_;
+    // Runtime's own shaders (RomFS). Draws whose game shaders are not in the
+    // cache are rendered flat magenta with these when debug_draw_missing_ is
+    // set, so geometry is visible while the shader harvest is incomplete.
+    DkShader fallback_vs_{}, fallback_ps_{};
+    bool fallback_loaded_ = false;
+    bool debug_draw_missing_ = false;
+    std::function<CompositeLayout()> layout_provider_;
+    RendererStats stats_;
+};
+
+} // namespace splatnx::gfx

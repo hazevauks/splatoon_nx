@@ -1,0 +1,39 @@
+# ---------------------------------------------------------------------------
+# Game data — NEVER commit. Everything derived from the user's own dump stays
+# local (or on the SD card). This includes the recompiled C++ output.
+# ---------------------------------------------------------------------------
+*.wua
+*.wud
+*.wux
+*.rpx
+*.rpl
+*.szs
+*.sarc
+*.pack
+*.bfres
+*.bfstm
+*.bars
+*.bfsar
+/game/
+/dump/
+/gen/
+/harvest/
+shadercache*.bin
+
+# Build output
+/build*/
+/out/
+*.nro
+*.nacp
+*.elf
+*.nso
+*.dksh
+
+# IDE / OS noise
+.vs/
+.vscode/
+.idea/
+*.user
+Thumbs.db
+.DS_Store
+compile_commands.json

@@ -1,0 +1,102 @@
+# CI for splatoon_nx.
+#
+# * switch: builds the NRO in bootstrap mode (runtime only) inside devkitPro's
+#   official devkitA64 image. The image runs on GitHub's runners — nothing to
+#   install locally.
+# * host:   builds the PC tools (wua_extract, sarc_tool, rpx_info) and runs the
+#   unit tests on Linux and Windows.
+#
+# The recompiled game code is NOT built here: it is generated from your own
+# dump and must never be pushed (see docs/build.md, "Game code"). Build the
+# full NRO locally, or on a self-hosted runner that has the dump.
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  switch:
+    name: Switch NRO (bootstrap)
+    runs-on: ubuntu-latest
+    container: devkitpro/devkita64:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Portlibs
+        run: dkp-pacman -Sy --needed --noconfirm switch-zlib switch-zstd
+
+      - name: Configure
+        run: cmake -B build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE=$DEVKITPRO/cmake/Switch.cmake
+
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: splatoon_nx-nro
+          path: build/splatoon_nx.nro
+          if-no-files-found: error
+
+  host-linux:
+    name: Host tools + tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build zlib1g-dev libzstd-dev
+      - name: Configure
+        run: cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tools-linux
+          path: |
+            build/wua_extract
+            build/sarc_tool
+            build/rpx_info
+
+  host-windows:
+    name: Host tools + tests (Windows)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: false
+          install: >-
+            mingw-w64-clang-x86_64-clang
+            mingw-w64-clang-x86_64-cmake
+            mingw-w64-clang-x86_64-ninja
+            mingw-w64-clang-x86_64-zlib
+            mingw-w64-clang-x86_64-zstd
+      - name: Configure
+        # Static .a libraries + -static: the uploaded .exe files run outside msys2.
+        run: >-
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          -DCMAKE_FIND_LIBRARY_SUFFIXES=.a -DCMAKE_EXE_LINKER_FLAGS=-static
+      - name: Build
+        run: cmake --build build
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tools-windows
+          path: |
+            build/wua_extract.exe
+            build/sarc_tool.exe
+            build/rpx_info.exe

@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: MIT
+// coreinit memory API: MEM heaps, default-heap function pointers, cache ops,
+// block copies.
+//
+// Wii U memory model -> Switch
+//   MEM1 (32 MiB EDRAM, fast)    -> plain RAM at 0xF4000000. Games put render
+//                                   targets there; on Switch they live in GPU
+//                                   memory anyway (gfx keeps its own images).
+//   MEM2 (1 GiB DDR3 for the app) -> RAM at 0x10000000 (after .data/.bss).
+//   Foreground bucket            -> RAM at 0xE0000000.
+//   Cache maintenance (DCFlush*, DCInvalidate*) -> no-ops: the CPU sees
+//   coherent memory, and GPU visibility is handled by the renderer copying
+//   guest buffers on GX2Invalidate (see gfx/gx2/gx2_api.cpp).
+#include "common/log.h"
+#include "os/coreinit/os_sync.h"
+#include "os/hle/hle.h"
+#include "os/memory/guest_heap.h"
+#include "os/memory/guest_memory.h"
+
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <variant>
+
+namespace splatnx::os {
+
+namespace {
+
+constexpr uint32_t kExpHeapTag = 0x45585048;   // 'EXPH'
+constexpr uint32_t kFrmHeapTag = 0x46524D48;   // 'FRMH'
+constexpr uint32_t kHeapHeaderSize = 0x40;     // reserved at the start like Cafe's MEMHeapHeader
+
+enum BaseHeap : uint32_t { kBaseMem1 = 0, kBaseMem2 = 1, kBaseFg = 8 };
+
+using Heap = std::variant<std::unique_ptr<ExpHeap>, std::unique_ptr<FrmHeap>>;
+
+struct HeapTable {
+    std::mutex mutex;
+    std::unordered_map<uint32_t, Heap> heaps;   // handle (guest addr) -> heap
+    uint32_t base_heaps[9] = {};
+};
+
+HeapTable& Heaps() {
+    static HeapTable t;
+    return t;
+}
+
+uint32_t CreateHeap(uint32_t start, uint32_t size, bool frame) {
+    if (size <= kHeapHeaderSize) return 0;
+    Mem().Write<uint32_t>(start, frame ? kFrmHeapTag : kExpHeapTag);
+    Heap h;
+    if (frame) h = std::make_unique<FrmHeap>(start + kHeapHeaderSize, size - kHeapHeaderSize);
+    else h = std::make_unique<ExpHeap>(start + kHeapHeaderSize, size - kHeapHeaderSize);
+    auto& t = Heaps();
+    std::lock_guard lock(t.mutex);
+    t.heaps[start] = std::move(h);
+    return start;
+}
+
+ExpHeap* AsExp(uint32_t handle) {
+    auto& t = Heaps();
+    std::lock_guard lock(t.mutex);
+    auto it = t.heaps.find(handle);
+    if (it == t.heaps.end()) return nullptr;
+    auto* p = std::get_if<std::unique_ptr<ExpHeap>>(&it->second);
+    return p ? p->get() : nullptr;
+}
+
+FrmHeap* AsFrm(uint32_t handle) {
+    auto& t = Heaps();
+    std::lock_guard lock(t.mutex);
+    auto it = t.heaps.find(handle);
+    if (it == t.heaps.end()) return nullptr;
+    auto* p = std::get_if<std::unique_ptr<FrmHeap>>(&it->second);
+    return p ? p->get() : nullptr;
+}
+
+void DestroyHeap(uint32_t handle) {
+    auto& t = Heaps();
+    std::lock_guard lock(t.mutex);
+    t.heaps.erase(handle);
+}
+
+uint32_t DefaultHeap() { return Heaps().base_heaps[kBaseMem2]; }
+
+// --- Default heap function pointers (data imports) --------------------------
+void DefaultAlloc(GuestCPU* cpu) {
+    ExpHeap* h = AsExp(DefaultHeap());
+    hle::Return(cpu, h ? h->Alloc(hle::ArgU32(cpu, 0), 0x40) : 0);
+}
+void DefaultAllocEx(GuestCPU* cpu) {
+    ExpHeap* h = AsExp(DefaultHeap());
+    hle::Return(cpu, h ? h->Alloc(hle::ArgU32(cpu, 0), hle::ArgS32(cpu, 1)) : 0);
+}
+void DefaultFree(GuestCPU* cpu) {
+    const uint32_t addr = hle::ArgU32(cpu, 0);
+    if (ExpHeap* h = AsExp(DefaultHeap())) {
+        const uint32_t size = h->BlockSize(addr);
+        if (h->Free(addr) && size) ForgetSyncObjects(addr, size);
+    }
+}
+
+} // namespace
+
+/// Called by the boot code once guest memory is committed and the RPX loaded.
+/// `mem2_free_start` is the first byte after .bss (page aligned).
+void InitCafeHeaps(uint32_t mem2_free_start, uint32_t mem2_end, uint32_t mem1_base, uint32_t mem1_size,
+                   uint32_t fg_base, uint32_t fg_size) {
+    auto& t = Heaps();
+    t.base_heaps[kBaseMem2] = CreateHeap(mem2_free_start, mem2_end - mem2_free_start, /*frame=*/false);
+    t.base_heaps[kBaseMem1] = CreateHeap(mem1_base, mem1_size, /*frame=*/true);
+    t.base_heaps[kBaseFg] = CreateHeap(fg_base, fg_size, /*frame=*/true);
+
+    // MEMAllocFromDefaultHeap & co are *variables* holding function pointers.
+    struct { const char* name; hle::HleFn fn; } ptrs[] = {
+        {"MEMAllocFromDefaultHeap", &DefaultAlloc},
+        {"MEMAllocFromDefaultHeapEx", &DefaultAllocEx},
+        {"MEMFreeToDefaultHeap", &DefaultFree},
+    };
+    for (const auto& p : ptrs) {
+        const uint32_t var = Mem().RuntimeAlloc(4, 4);
+        Mem().Write<uint32_t>(var, hle::MakeHostThunk(p.fn));
+        hle::RegisterDataImport("coreinit", p.name, var);
+    }
+    SNX_INFO("heap", "MEM2 default heap 0x%08x-0x%08x (%u MiB)", mem2_free_start, mem2_end,
+             (mem2_end - mem2_free_start) >> 20);
+}
+
+// ===========================================================================
+// HLE exports
+// ===========================================================================
+SNX_HLE("coreinit", MEMGetBaseHeapHandle) {
+    const uint32_t arena = hle::ArgU32(cpu, 0);
+    hle::Return(cpu, arena < 9 ? Heaps().base_heaps[arena] : 0);
+}
+
+SNX_HLE("coreinit", MEMCreateExpHeapEx) {
+    hle::Return(cpu, CreateHeap(hle::ArgU32(cpu, 0), hle::ArgU32(cpu, 1), false));
+}
+SNX_HLE("coreinit", MEMDestroyExpHeap) {
+    const uint32_t h = hle::ArgU32(cpu, 0);
+    DestroyHeap(h);
+    hle::Return(cpu, h);
+}
+SNX_HLE("coreinit", MEMAllocFromExpHeapEx) {
+    ExpHeap* h = AsExp(hle::ArgU32(cpu, 0));
+    const uint32_t addr = h ? h->Alloc(hle::ArgU32(cpu, 1), hle::ArgS32(cpu, 2)) : 0;
+    if (!addr) SNX_WARN("heap", "ExpHeap 0x%08x: alloc of %u bytes failed", hle::ArgU32(cpu, 0), hle::ArgU32(cpu, 1));
+    hle::Return(cpu, addr);
+}
+SNX_HLE("coreinit", MEMFreeToExpHeap) {
+    if (ExpHeap* h = AsExp(hle::ArgU32(cpu, 0))) {
+        const uint32_t addr = hle::ArgU32(cpu, 1);
+        const uint32_t size = h->BlockSize(addr);
+        if (h->Free(addr) && size) ForgetSyncObjects(addr, size);
+    }
+}
+SNX_HLE("coreinit", MEMGetAllocatableSizeForExpHeapEx) {
+    ExpHeap* h = AsExp(hle::ArgU32(cpu, 0));
+    hle::Return(cpu, h ? h->AllocatableSize(hle::ArgS32(cpu, 1)) : 0);
+}
+
+SNX_HLE("coreinit", MEMCreateFrmHeapEx) {
+    hle::Return(cpu, CreateHeap(hle::ArgU32(cpu, 0), hle::ArgU32(cpu, 1), true));
+}
+SNX_HLE("coreinit", MEMDestroyFrmHeap) {
+    const uint32_t h = hle::ArgU32(cpu, 0);
+    DestroyHeap(h);
+    hle::Return(cpu, h);
+}
+SNX_HLE("coreinit", MEMAllocFromFrmHeapEx) {
+    FrmHeap* h = AsFrm(hle::ArgU32(cpu, 0));
+    hle::Return(cpu, h ? h->Alloc(hle::ArgU32(cpu, 1), hle::ArgS32(cpu, 2)) : 0);
+}
+SNX_HLE("coreinit", MEMFreeToFrmHeap) {
+    if (FrmHeap* h = AsFrm(hle::ArgU32(cpu, 0))) h->Free(hle::ArgU32(cpu, 1));
+}
+SNX_HLE("coreinit", MEMGetAllocatableSizeForFrmHeapEx) {
+    FrmHeap* h = AsFrm(hle::ArgU32(cpu, 0));
+    hle::Return(cpu, h ? h->AllocatableSize(hle::ArgS32(cpu, 1)) : 0);
+}
+
+// Overlay arena (extra MEM2 borrowed from the system) — not available.
+SNX_HLE("coreinit", OSEnableOverlayArena) { hle::Return(cpu, 0); }
+SNX_HLE("coreinit", OSIsEnabledOverlayArena) { hle::Return(cpu, 0); }
+
+// --- Cache maintenance: coherent on the host --------------------------------
+SNX_HLE("coreinit", DCFlushRange) {}
+SNX_HLE("coreinit", DCFlushRangeNoSync) {}
+SNX_HLE("coreinit", DCInvalidateRange) {}
+SNX_HLE("coreinit", DCStoreRange) {}
+SNX_HLE("coreinit", DCZeroRange) {
+    if (void* p = hle::ArgPtr<void>(cpu, 0)) std::memset(p, 0, hle::ArgU32(cpu, 1));
+}
+SNX_HLE("coreinit", OSIsAddressRangeDCValid) { hle::Return(cpu, 1); }
+SNX_HLE("coreinit", OSMemoryBarrier) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+SNX_HLE("coreinit", OSCoherencyBarrier) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+SNX_HLE("coreinit", OSEnforceInorderIO) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+
+// --- Byte copies (byte-for-byte: endianness is irrelevant) -------------------
+SNX_HLE("coreinit", memcpy) {
+    std::memcpy(hle::ArgPtr<void>(cpu, 0), hle::ArgPtr<void>(cpu, 1), hle::ArgU32(cpu, 2));
+}
+SNX_HLE("coreinit", memmove) {
+    std::memmove(hle::ArgPtr<void>(cpu, 0), hle::ArgPtr<void>(cpu, 1), hle::ArgU32(cpu, 2));
+}
+SNX_HLE("coreinit", memset) {
+    std::memset(hle::ArgPtr<void>(cpu, 0), int(hle::ArgU32(cpu, 1) & 0xFF), hle::ArgU32(cpu, 2));
+}
+SNX_HLE("coreinit", OSBlockMove) {
+    std::memmove(hle::ArgPtr<void>(cpu, 0), hle::ArgPtr<void>(cpu, 1), hle::ArgU32(cpu, 2));
+    hle::Return(cpu, hle::ArgU32(cpu, 0));
+}
+SNX_HLE("coreinit", OSBlockSet) {
+    std::memset(hle::ArgPtr<void>(cpu, 0), int(hle::ArgU32(cpu, 1) & 0xFF), hle::ArgU32(cpu, 2));
+    hle::Return(cpu, hle::ArgU32(cpu, 0));
+}
+
+} // namespace splatnx::os

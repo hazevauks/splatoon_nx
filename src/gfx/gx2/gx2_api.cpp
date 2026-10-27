@@ -1,0 +1,734 @@
+// SPDX-License-Identifier: MIT
+// GX2 HLE: every function translates its arguments into PM4 on the current
+// command target (main ring or an open display list). Nothing here talks to
+// deko3d directly — see gx2_state.cpp (processor) and gfx/deko (backend).
+//
+// Implemented: the subset Gambit.rpx imports that matters for getting a
+// frame on screen. Everything else falls through to the logging stub.
+#include "gfx/gx2/gx2_api.h"
+
+#include "common/log.h"
+#include "gfx/gx2/gx2_state.h"
+#include "gfx/gx2/gx2_types.h"
+#include "gfx/gx2/pm4.h"
+#include "os/hle/hle.h"
+#include "os/memory/guest_memory.h"
+
+#include <algorithm>
+#include <bit>
+#include <cstring>
+#include <memory>
+#include <mutex>
+
+namespace splatnx::gx2 {
+
+using namespace pm4;
+using os::Mem;
+
+namespace {
+
+struct Gx2Context {
+    std::mutex mutex;                        // guards writer + processor (one GPU)
+    Writer writer;
+    std::unique_ptr<Processor> processor;
+    GpuBackend* backend = nullptr;
+    PresentHook present_hook = nullptr;
+    uint32_t swap_count = 0;
+    uint32_t swap_interval = 1;
+    // TV/DRC scan buffers registered by the game (guest memory we never read:
+    // the backend keeps the real images).
+    uint32_t tv_buffer = 0, drc_buffer = 0;
+};
+
+Gx2Context& Ctx() {
+    static Gx2Context c;
+    return c;
+}
+
+uint32_t F2U(float f) { return std::bit_cast<uint32_t>(f); }
+
+/// All HLE emitters run under the context lock.
+template <typename Fn>
+void Emit(Fn&& fn) {
+    auto& c = Ctx();
+    std::lock_guard lock(c.mutex);
+    fn(c.writer);
+}
+
+void NoteProgram(uint32_t addr, uint32_t size) {
+    auto& c = Ctx();
+    std::lock_guard lock(c.mutex);
+    if (c.processor) c.processor->State().NoteProgram(addr, size);
+}
+
+void SubmitLocked(Gx2Context& c) {
+    if (c.writer.RingEmpty() || !c.processor) return;
+    const auto ring = c.writer.TakeRing();
+    c.processor->Execute(ring);
+}
+
+} // namespace
+
+void SetBackend(GpuBackend* backend) {
+    auto& c = Ctx();
+    std::lock_guard lock(c.mutex);
+    c.backend = backend;
+    c.processor = backend ? std::make_unique<Processor>(*backend) : nullptr;
+}
+
+void SetPresentHook(PresentHook hook) { Ctx().present_hook = hook; }
+
+void FlushRing() {
+    auto& c = Ctx();
+    std::lock_guard lock(c.mutex);
+    SubmitLocked(c);
+}
+
+// ===========================================================================
+// Init / presentation
+// ===========================================================================
+SNX_HLE("gx2", GX2Init) { SNX_INFO("gx2", "GX2Init"); }
+SNX_HLE("gx2", GX2Shutdown) {}
+SNX_HLE("gx2", GX2TempGetGPUVersion) { hle::Return(cpu, 2); }
+
+// void GX2CalcTVSize(GX2TVRenderMode, GX2SurfaceFormat, GX2BufferingMode, uint32* size, BOOL* scaleNeeded)
+SNX_HLE("gx2", GX2CalcTVSize) {
+    // Generous: 1920x1080x4 per buffer x buffering mode. Contents are never
+    // read back; the size only has to satisfy the game's allocator.
+    const uint32_t buffering = hle::ArgU32(cpu, 2);
+    Mem().Write<uint32_t>(hle::ArgU32(cpu, 3), 1920 * 1080 * 4 * (buffering ? buffering : 2));
+    if (hle::ArgU32(cpu, 4)) Mem().Write<uint32_t>(hle::ArgU32(cpu, 4), 0);
+}
+SNX_HLE("gx2", GX2CalcDRCSize) {
+    const uint32_t buffering = hle::ArgU32(cpu, 2);
+    Mem().Write<uint32_t>(hle::ArgU32(cpu, 3), 854 * 480 * 4 * (buffering ? buffering : 2));
+    if (hle::ArgU32(cpu, 4)) Mem().Write<uint32_t>(hle::ArgU32(cpu, 4), 0);
+}
+SNX_HLE("gx2", GX2SetTVBuffer) { Ctx().tv_buffer = hle::ArgU32(cpu, 0); }
+SNX_HLE("gx2", GX2SetDRCBuffer) { Ctx().drc_buffer = hle::ArgU32(cpu, 0); }
+SNX_HLE("gx2", GX2SetTVEnable) {}
+SNX_HLE("gx2", GX2SetDRCEnable) {}
+SNX_HLE("gx2", GX2SetTVScale) {}
+SNX_HLE("gx2", GX2SetDRCScale) {}
+SNX_HLE("gx2", GX2SetTVGamma) {}
+SNX_HLE("gx2", GX2SetDRCGamma) {}
+SNX_HLE("gx2", GX2SetSwapInterval) { Ctx().swap_interval = hle::ArgU32(cpu, 0); }
+
+// void GX2CopyColorBufferToScanBuffer(GX2ColorBuffer*, GX2ScanTarget)
+SNX_HLE("gx2", GX2CopyColorBufferToScanBuffer) {
+    const uint32_t cb = hle::ArgU32(cpu, 0), target = hle::ArgU32(cpu, 1);
+    Emit([&](Writer& w) { w.Packet3(kHleCopyToScanBuffer, {cb, target}); });
+}
+
+SNX_HLE("gx2", GX2SwapScanBuffers) {
+    auto& c = Ctx();
+    std::lock_guard lock(c.mutex);
+    c.writer.Packet3(kHleSwapScanBuffers, {0});
+    SubmitLocked(c);   // present happens inside the backend's SwapScanBuffers
+    ++c.swap_count;
+    if (c.present_hook) c.present_hook();
+}
+
+// Vsync pacing is done by the swapchain present (dkQueuePresentImage blocks
+// on the next free image), so these only need to flush.
+SNX_HLE("gx2", GX2WaitForVsync) { FlushRing(); }
+SNX_HLE("gx2", GX2DrawDone) { FlushRing(); }
+SNX_HLE("gx2", GX2Flush) { FlushRing(); }
+
+// void GX2GetSwapStatus(uint32* swapCount, uint32* flipCount, OSTime* lastFlip, OSTime* lastVsync)
+SNX_HLE("gx2", GX2GetSwapStatus) {
+    const uint32_t n = Ctx().swap_count;
+    if (hle::ArgU32(cpu, 0)) Mem().Write<uint32_t>(hle::ArgU32(cpu, 0), n);
+    if (hle::ArgU32(cpu, 1)) Mem().Write<uint32_t>(hle::ArgU32(cpu, 1), n);
+    if (hle::ArgU32(cpu, 2)) Mem().Write<uint64_t>(hle::ArgU32(cpu, 2), 0);
+    if (hle::ArgU32(cpu, 3)) Mem().Write<uint64_t>(hle::ArgU32(cpu, 3), 0);
+}
+SNX_HLE("gx2", GX2GetLastFrame) { hle::Return(cpu, 0); }
+
+// ===========================================================================
+// Render targets & clears
+// ===========================================================================
+// void GX2SetColorBuffer(GX2ColorBuffer*, GX2RenderTarget)
+SNX_HLE("gx2", GX2SetColorBuffer) {
+    const auto* cb = hle::ArgPtr<const ColorBuffer>(cpu, 0);
+    const uint32_t target = hle::ArgU32(cpu, 1) & 7;
+    if (!cb) return;
+    const Surface& s = cb->surface;
+    const uint32_t pitch = s.pitch ? uint32_t(s.pitch) : uint32_t(s.width);
+    const uint32_t regs_base[] = {uint32_t(s.image) >> 8};
+    const uint32_t regs_size[] = {GpuState::EncodeSize(pitch, s.height)};
+    const uint32_t regs_info[] = {GpuState::EncodeColorInfo(s.format, TileMode(uint32_t(s.tile_mode)))};
+    Emit([&](Writer& w) {
+        w.SetRegs(kSetContextReg, kContextBase, reg::CB_COLOR0_BASE + target, regs_base);
+        w.SetRegs(kSetContextReg, kContextBase, reg::CB_COLOR0_SIZE + target, regs_size);
+        w.SetRegs(kSetContextReg, kContextBase, reg::CB_COLOR0_INFO + target, regs_info);
+    });
+}
+
+SNX_HLE("gx2", GX2SetDepthBuffer) {
+    const auto* db = hle::ArgPtr<const DepthBuffer>(cpu, 0);
+    if (!db) return;
+    const Surface& s = db->surface;
+    const uint32_t pitch = s.pitch ? uint32_t(s.pitch) : uint32_t(s.width);
+    Emit([&](Writer& w) {
+        w.SetContextReg(reg::DB_DEPTH_BASE, uint32_t(s.image) >> 8);
+        w.SetContextReg(reg::DB_DEPTH_SIZE, GpuState::EncodeSize(pitch, s.height));
+        w.SetContextReg(reg::DB_DEPTH_INFO, uint32_t(s.format) == 0x81C ? 7u : 3u);
+    });
+}
+
+SNX_HLE("gx2", GX2InitColorBufferRegs) {}   // registers are derived from the struct at Set time
+SNX_HLE("gx2", GX2InitDepthBufferRegs) {}
+SNX_HLE("gx2", GX2InitDepthBufferHiZEnable) {}
+SNX_HLE("gx2", GX2CalcColorBufferAuxInfo) {
+    if (hle::ArgU32(cpu, 1)) Mem().Write<uint32_t>(hle::ArgU32(cpu, 1), 0);   // no MSAA aux buffer
+    if (hle::ArgU32(cpu, 2)) Mem().Write<uint32_t>(hle::ArgU32(cpu, 2), 0x800);
+}
+SNX_HLE("gx2", GX2CalcDepthBufferHiZInfo) {
+    if (hle::ArgU32(cpu, 1)) Mem().Write<uint32_t>(hle::ArgU32(cpu, 1), 0x1000);   // dummy HiZ size
+    if (hle::ArgU32(cpu, 2)) Mem().Write<uint32_t>(hle::ArgU32(cpu, 2), 0x800);
+}
+
+// void GX2ClearColor(GX2ColorBuffer*, float r, float g, float b, float a)
+SNX_HLE("gx2", GX2ClearColor) {
+    const uint32_t cb = hle::ArgU32(cpu, 0);
+    const uint32_t r = F2U(hle::ArgF32(cpu, 0)), g = F2U(hle::ArgF32(cpu, 1));
+    const uint32_t b = F2U(hle::ArgF32(cpu, 2)), a = F2U(hle::ArgF32(cpu, 3));
+    Emit([&](Writer& w) { w.Packet3(kHleClearColor, {cb, r, g, b, a}); });
+}
+
+// void GX2ClearDepthStencilEx(GX2DepthBuffer*, float depth, uint8 stencil, GX2ClearFlags)
+SNX_HLE("gx2", GX2ClearDepthStencilEx) {
+    const uint32_t db = hle::ArgU32(cpu, 0);
+    const uint32_t depth = F2U(hle::ArgF32(cpu, 0));
+    const uint32_t stencil = hle::ArgU32(cpu, 1), flags = hle::ArgU32(cpu, 2);
+    Emit([&](Writer& w) { w.Packet3(kHleClearDepthStencil, {db, flags, depth, stencil}); });
+}
+
+// void GX2ClearBuffersEx(GX2ColorBuffer*, GX2DepthBuffer*, r, g, b, a, depth, uint8 stencil, flags)
+SNX_HLE("gx2", GX2ClearBuffersEx) {
+    const uint32_t cb = hle::ArgU32(cpu, 0), db = hle::ArgU32(cpu, 1);
+    const uint32_t r = F2U(hle::ArgF32(cpu, 0)), g = F2U(hle::ArgF32(cpu, 1));
+    const uint32_t b = F2U(hle::ArgF32(cpu, 2)), a = F2U(hle::ArgF32(cpu, 3));
+    const uint32_t depth = F2U(hle::ArgF32(cpu, 4));
+    const uint32_t stencil = hle::ArgU32(cpu, 2), flags = hle::ArgU32(cpu, 3);
+    Emit([&](Writer& w) {
+        w.Packet3(kHleClearColor, {cb, r, g, b, a});
+        w.Packet3(kHleClearDepthStencil, {db, flags, depth, stencil});
+    });
+}
+
+// ===========================================================================
+// Viewport / scissor / fixed-function state
+// ===========================================================================
+// void GX2SetViewport(float x, y, w, h, near, far)
+SNX_HLE("gx2", GX2SetViewport) {
+    const float x = hle::ArgF32(cpu, 0), y = hle::ArgF32(cpu, 1);
+    const float w = hle::ArgF32(cpu, 2), h = hle::ArgF32(cpu, 3);
+    const float n = hle::ArgF32(cpu, 4), f = hle::ArgF32(cpu, 5);
+    const uint32_t vp[6] = {F2U(w * 0.5f), F2U(x + w * 0.5f), F2U(h * 0.5f), F2U(y + h * 0.5f),
+                            F2U((f - n) * 0.5f), F2U((f + n) * 0.5f)};
+    const uint32_t z[2] = {F2U(std::min(n, f)), F2U(std::max(n, f))};
+    Emit([&](Writer& wr) {
+        wr.SetRegs(kSetContextReg, kContextBase, reg::PA_CL_VPORT_XSCALE, vp);
+        wr.SetRegs(kSetContextReg, kContextBase, reg::PA_SC_VPORT_ZMIN_0, z);
+    });
+}
+
+// void GX2SetScissor(uint32 x, y, w, h)
+SNX_HLE("gx2", GX2SetScissor) {
+    const uint32_t x = hle::ArgU32(cpu, 0), y = hle::ArgU32(cpu, 1);
+    const uint32_t w = hle::ArgU32(cpu, 2), h = hle::ArgU32(cpu, 3);
+    const uint32_t regs[2] = {(x & 0x3FFF) | ((y & 0x3FFF) << 16), ((x + w) & 0x3FFF) | (((y + h) & 0x3FFF) << 16)};
+    Emit([&](Writer& wr) { wr.SetRegs(kSetContextReg, kContextBase, reg::PA_SC_GENERIC_SCISSOR_TL, regs); });
+}
+
+// void GX2SetBlendControl(target, colorSrc, colorDst, colorComb, useAlphaBlend, alphaSrc, alphaDst, alphaComb)
+SNX_HLE("gx2", GX2SetBlendControl) {
+    const uint32_t target = hle::ArgU32(cpu, 0) & 7;
+    uint32_t v = (hle::ArgU32(cpu, 1) & 0x1F) | ((hle::ArgU32(cpu, 3) & 7) << 5) | ((hle::ArgU32(cpu, 2) & 0x1F) << 8);
+    if (hle::ArgU32(cpu, 4)) {
+        v |= ((hle::ArgU32(cpu, 5) & 0x1F) << 16) | ((hle::ArgU32(cpu, 7) & 7) << 21) |
+             ((hle::ArgU32(cpu, 6) & 0x1F) << 24) | (1u << 29);   // SEPARATE_ALPHA_BLEND
+    }
+    Emit([&](Writer& w) { w.SetContextReg(reg::CB_BLEND0_CONTROL + target, v); });
+}
+
+// void GX2SetColorControl(GX2LogicOp, uint8 blendEnableMask, BOOL multiWrite, BOOL colorBufferEnable)
+SNX_HLE("gx2", GX2SetColorControl) {
+    const uint32_t rop = hle::ArgU32(cpu, 0) & 0xFF;
+    const uint32_t blend_mask = hle::ArgU32(cpu, 1) & 0xFF;
+    const uint32_t multiwrite = hle::ArgU32(cpu, 2) ? 1u : 0u;
+    const uint32_t special_op = hle::ArgU32(cpu, 3) ? 0u : 1u;   // 1 = DISABLE color writes
+    const uint32_t v = (multiwrite << 1) | (special_op << 4) | (blend_mask << 8) | (rop << 16);
+    Emit([&](Writer& w) { w.SetContextReg(reg::CB_COLOR_CONTROL, v); });
+}
+
+// void GX2SetDepthStencilControl(depthTest, depthWrite, depthCompare, stencilTest, backfaceStencil,
+//     frontCompare, frontPass, frontZFail, frontFail, backCompare, backPass, backZFail, backFail)
+// Args 8+ are passed on the guest stack (r1 + 8 + 4*n): only 8 GPRs are used for arguments.
+SNX_HLE("gx2", GX2SetDepthStencilControl) {
+    auto stack_arg = [&](int n) { return Mem().Read<uint32_t>(cpu->gpr[1] + 8 + 4 * n); };
+    uint32_t v = 0;
+    v |= hle::ArgU32(cpu, 3) ? 1u : 0u;                 // STENCIL_ENABLE
+    v |= hle::ArgU32(cpu, 0) ? 2u : 0u;                 // Z_ENABLE
+    v |= hle::ArgU32(cpu, 1) ? 4u : 0u;                 // Z_WRITE_ENABLE
+    v |= (hle::ArgU32(cpu, 2) & 7) << 4;                // ZFUNC
+    v |= hle::ArgU32(cpu, 4) ? (1u << 7) : 0u;          // BACKFACE_ENABLE
+    v |= (hle::ArgU32(cpu, 5) & 7) << 8;                // STENCILFUNC
+    v |= (hle::ArgU32(cpu, 6) & 7) << 14;               // STENCILZPASS
+    v |= (hle::ArgU32(cpu, 7) & 7) << 17;               // STENCILZFAIL
+    v |= (stack_arg(0) & 7) << 11;                      // STENCILFAIL
+    v |= (stack_arg(1) & 7) << 20;                      // STENCILFUNC_BF
+    v |= (stack_arg(2) & 7) << 26;                      // STENCILZPASS_BF
+    v |= (stack_arg(3) & 7) << 29;                      // STENCILZFAIL_BF
+    v |= (stack_arg(4) & 7) << 23;                      // STENCILFAIL_BF
+    Emit([&](Writer& w) { w.SetContextReg(reg::DB_DEPTH_CONTROL, v); });
+}
+
+// void GX2SetPolygonControl(frontFace, cullFront, cullBack, polyMode, modeFront, modeBack,
+//                           offsetFront, offsetBack, offsetPointLine)
+SNX_HLE("gx2", GX2SetPolygonControl) {
+    auto stack_arg = [&](int n) { return Mem().Read<uint32_t>(cpu->gpr[1] + 8 + 4 * n); };
+    uint32_t v = 0;
+    v |= hle::ArgU32(cpu, 1) ? 1u : 0u;                 // CULL_FRONT
+    v |= hle::ArgU32(cpu, 2) ? 2u : 0u;                 // CULL_BACK
+    v |= (hle::ArgU32(cpu, 0) & 1) << 2;                // FACE (0 = CCW)
+    v |= (hle::ArgU32(cpu, 3) & 1) << 3;                // POLY_MODE
+    v |= (hle::ArgU32(cpu, 4) & 7) << 5;                // POLYMODE_FRONT_PTYPE
+    v |= (hle::ArgU32(cpu, 5) & 7) << 8;                // POLYMODE_BACK_PTYPE
+    v |= (hle::ArgU32(cpu, 6) & 1) << 11;               // POLY_OFFSET_FRONT_ENABLE
+    v |= (hle::ArgU32(cpu, 7) & 1) << 12;               // POLY_OFFSET_BACK_ENABLE
+    v |= (stack_arg(0) & 1) << 13;                      // POLY_OFFSET_PARA_ENABLE
+    Emit([&](Writer& w) { w.SetContextReg(reg::PA_SU_SC_MODE_CNTL, v); });
+}
+
+SNX_HLE("gx2", GX2SetCullOnlyControl) {
+    const uint32_t v = (hle::ArgU32(cpu, 1) ? 1u : 0u) | (hle::ArgU32(cpu, 2) ? 2u : 0u) |
+                       ((hle::ArgU32(cpu, 0) & 1) << 2);
+    Emit([&](Writer& w) { w.SetContextReg(reg::PA_SU_SC_MODE_CNTL, v); });
+}
+
+// void GX2SetDepthOnlyControl(depthTest, depthWrite, depthCompare)
+SNX_HLE("gx2", GX2SetDepthOnlyControl) {
+    const uint32_t v = (hle::ArgU32(cpu, 0) ? 2u : 0u) | (hle::ArgU32(cpu, 1) ? 4u : 0u) |
+                       ((hle::ArgU32(cpu, 2) & 7) << 4);
+    Emit([&](Writer& w) { w.SetContextReg(reg::DB_DEPTH_CONTROL, v); });
+}
+
+// void GX2SetTargetChannelMasks(t0..t7) — 4-bit RGBA write mask per target
+SNX_HLE("gx2", GX2SetTargetChannelMasks) {
+    uint32_t v = 0;
+    for (int i = 0; i < 8; ++i) v |= (hle::ArgU32(cpu, i) & 0xF) << (i * 4);   // r3..r10
+    Emit([&](Writer& w) { w.SetContextReg(reg::CB_TARGET_MASK, v); });
+}
+
+// void GX2SetAlphaTest(BOOL enable, GX2CompareFunction func, float ref)
+SNX_HLE("gx2", GX2SetAlphaTest) {
+    const uint32_t ctl = (hle::ArgU32(cpu, 1) & 7) | (hle::ArgU32(cpu, 0) ? 8u : 0u);
+    const uint32_t ref = F2U(hle::ArgF32(cpu, 0));
+    Emit([&](Writer& w) {
+        w.SetContextReg(reg::SX_ALPHA_TEST_CONTROL, ctl);
+        w.SetContextReg(reg::SX_ALPHA_REF, ref);
+    });
+}
+
+// void GX2SetBlendConstantColor(float r, g, b, a)
+SNX_HLE("gx2", GX2SetBlendConstantColor) {
+    const uint32_t c[4] = {F2U(hle::ArgF32(cpu, 0)), F2U(hle::ArgF32(cpu, 1)), F2U(hle::ArgF32(cpu, 2)),
+                           F2U(hle::ArgF32(cpu, 3))};
+    Emit([&](Writer& w) { w.SetRegs(kSetContextReg, kContextBase, reg::CB_BLEND_RED, c); });
+}
+
+// ===========================================================================
+// Shaders
+// ===========================================================================
+SNX_HLE("gx2", GX2SetVertexShader) {
+    const auto* vs = hle::ArgPtr<const VertexShader>(cpu, 0);
+    if (!vs) return;
+    NoteProgram(vs->program, vs->size);
+    Emit([&](Writer& w) {
+        w.SetContextReg(reg::SQ_PGM_START_VS, uint32_t(vs->program) >> 8);
+        w.SetContextReg(reg::SQ_PGM_RESOURCES_VS, vs->regs[0]);
+    });
+}
+
+SNX_HLE("gx2", GX2SetPixelShader) {
+    const auto* ps = hle::ArgPtr<const PixelShader>(cpu, 0);
+    if (!ps) return;
+    NoteProgram(ps->program, ps->size);
+    Emit([&](Writer& w) {
+        w.SetContextReg(reg::SQ_PGM_START_PS, uint32_t(ps->program) >> 8);
+        w.SetContextReg(reg::SQ_PGM_RESOURCES_PS, ps->regs[0]);
+        w.SetContextReg(reg::SQ_PGM_EXPORTS_PS, ps->regs[1]);
+    });
+}
+
+SNX_HLE("gx2", GX2SetFetchShader) {
+    const auto* fs = hle::ArgPtr<const FetchShader>(cpu, 0);
+    if (!fs) return;
+    Emit([&](Writer& w) {
+        w.SetContextReg(reg::SQ_PGM_START_FS, uint32_t(fs->program) >> 8);
+        w.SetContextReg(reg::SQ_PGM_RESOURCES_FS, fs->sq_pgm_resources_fs);
+    });
+}
+
+SNX_HLE("gx2", GX2SetGeometryShader) {}   // Splatoon: unused at runtime as far as known (verify)
+SNX_HLE("gx2", GX2SetShaderModeEx) {}
+
+// uint32 GX2CalcFetchShaderSizeEx(uint32 attribCount, GX2FetchShaderType, GX2TessellationMode)
+SNX_HLE("gx2", GX2CalcFetchShaderSizeEx) {
+    // We never execute fetch shaders, but the game allocates this much and
+    // the address must be unique per fetch shader (it is our lookup key).
+    hle::Return(cpu, 0x100 + hle::ArgU32(cpu, 0) * 0x10);
+}
+
+// void GX2InitFetchShaderEx(GX2FetchShader*, uint8* buffer, uint32 count, const GX2AttribStream*, type, tess)
+SNX_HLE("gx2", GX2InitFetchShaderEx) {
+    auto* fs = hle::ArgPtr<FetchShader>(cpu, 0);
+    const uint32_t buffer = hle::ArgU32(cpu, 1);
+    const uint32_t count = hle::ArgU32(cpu, 2);
+    const auto* streams = hle::ArgPtr<const AttribStream>(cpu, 3);
+    if (!fs) return;
+    std::memset(static_cast<void*>(fs), 0, sizeof(FetchShader));
+    fs->type = hle::ArgU32(cpu, 4);
+    fs->size = 0x100 + count * 0x10;
+    fs->program = buffer;
+    fs->attrib_count = count;
+
+    FetchLayout layout;
+    if (streams) layout.streams.assign(streams, streams + count);
+    auto& c = Ctx();
+    std::lock_guard lock(c.mutex);
+    if (c.processor) c.processor->RecordFetchLayout(buffer, std::move(layout));
+}
+
+// ===========================================================================
+// Buffers, uniforms, textures, samplers
+// ===========================================================================
+// void GX2SetAttribBuffer(uint32 index, uint32 size, uint32 stride, void* buffer)
+SNX_HLE("gx2", GX2SetAttribBuffer) {
+    const uint32_t index = hle::ArgU32(cpu, 0) & 15;
+    const uint32_t res[1 + kResourceDwords] = {(kResVertexBufferBase + index) * kResourceDwords,
+                                               hle::ArgU32(cpu, 3), hle::ArgU32(cpu, 1), hle::ArgU32(cpu, 2),
+                                               0, 0, 0, 0};
+    Emit([&](Writer& w) { w.Packet3(kSetResource, res); });
+}
+
+namespace {
+void SetUniformBlock(GuestCPU* cpu, uint32_t stage_base) {
+    const uint32_t location = hle::ArgU32(cpu, 0) & 15;
+    const uint32_t size = hle::ArgU32(cpu, 1), data = hle::ArgU32(cpu, 2);
+    const uint32_t res[1 + kResourceDwords] = {(stage_base + kResUniformOffset + location) * kResourceDwords,
+                                               data, size, 0, 0, 0, 0, 0};
+    Emit([&](Writer& w) { w.Packet3(kSetResource, res); });
+}
+
+void SetUniformReg(GuestCPU* cpu, uint32_t alu_base) {
+    const uint32_t offset = hle::ArgU32(cpu, 0), count = hle::ArgU32(cpu, 1);
+    const uint8_t* src = hle::ArgPtr<const uint8_t>(cpu, 2);
+    if (!src || !count) return;
+    Emit([&](Writer& w) {
+        w.Dword(Type3(kSetAluConst, count + 1));
+        w.Dword(alu_base + offset);
+        for (uint32_t i = 0; i < count; ++i) w.Dword(load_be<uint32_t>(src + i * 4));
+    });
+}
+
+void SetTexture(GuestCPU* cpu, uint32_t stage_base) {
+    const auto* tex = hle::ArgPtr<const Texture>(cpu, 0);
+    const uint32_t unit = hle::ArgU32(cpu, 1) & 31;
+    if (!tex) return;
+    const Surface& s = tex->surface;
+    // HLE resource encoding (NOT bit-exact R7xx): enough for the backend to
+    // find/upload the image without dereferencing the GX2Texture later.
+    const uint32_t res[1 + kResourceDwords] = {
+        (stage_base + unit) * kResourceDwords,
+        s.image,
+        (uint32_t(s.width) & 0x3FFF) | ((uint32_t(s.height) & 0x3FFF) << 14) | ((uint32_t(s.dim) & 7) << 28),
+        (uint32_t(s.format) & 0xFFF) | ((uint32_t(s.tile_mode) & 0x1F) << 16) | ((uint32_t(s.mip_levels) & 0xF) << 24),
+        s.mipmaps,
+        s.pitch,
+        tex->comp_map,
+        (uint32_t(s.depth) & 0x7FF) | ((uint32_t(s.swizzle) & 0xFFFF) << 16)};
+    Emit([&](Writer& w) { w.Packet3(kSetResource, res); });
+}
+
+void SetSampler(GuestCPU* cpu, uint32_t sampler_base) {
+    const auto* smp = hle::ArgPtr<const Sampler>(cpu, 0);
+    const uint32_t unit = hle::ArgU32(cpu, 1) & 31;
+    if (!smp) return;
+    const uint32_t body[1 + kSamplerDwords] = {(sampler_base + unit) * kSamplerDwords, smp->regs[0], smp->regs[1],
+                                               smp->regs[2]};
+    Emit([&](Writer& w) { w.Packet3(kSetSampler, body); });
+}
+} // namespace
+
+SNX_HLE("gx2", GX2SetVertexUniformBlock) { SetUniformBlock(cpu, kResVsBase); }
+SNX_HLE("gx2", GX2SetPixelUniformBlock) { SetUniformBlock(cpu, kResPsBase); }
+SNX_HLE("gx2", GX2SetGeometryUniformBlock) { SetUniformBlock(cpu, kResGsBase); }
+SNX_HLE("gx2", GX2SetVertexUniformReg) { SetUniformReg(cpu, kAluConstVsBase); }
+SNX_HLE("gx2", GX2SetPixelUniformReg) { SetUniformReg(cpu, kAluConstPsBase); }
+SNX_HLE("gx2", GX2SetPixelTexture) { SetTexture(cpu, kResPsBase); }
+SNX_HLE("gx2", GX2SetVertexTexture) { SetTexture(cpu, kResVsBase); }
+SNX_HLE("gx2", GX2SetGeometryTexture) { SetTexture(cpu, kResGsBase); }
+SNX_HLE("gx2", GX2SetPixelSampler) { SetSampler(cpu, kSamplerPsBase); }
+SNX_HLE("gx2", GX2SetVertexSampler) { SetSampler(cpu, kSamplerVsBase); }
+SNX_HLE("gx2", GX2SetGeometrySampler) { SetSampler(cpu, kSamplerGsBase); }
+SNX_HLE("gx2", GX2InitTextureRegs) {}
+
+// --- Sampler word encoding (SQ_TEX_SAMPLER_WORD0..2) ---------------------------
+// WORD0: [2:0] CLAMP_X [5:3] CLAMP_Y [8:6] CLAMP_Z [11:9] XY_MAG_FILTER
+//        [14:12] XY_MIN_FILTER [16:15] Z_FILTER [18:17] MIP_FILTER
+//        [23:22] BORDER_COLOR_TYPE [28:26] DEPTH_COMPARE_FUNCTION     (verify)
+// WORD1: [9:0] MIN_LOD [19:10] MAX_LOD [31:20] LOD_BIAS (fixed point, 6 frac bits)
+namespace {
+void PatchWord(Sampler* s, int word, uint32_t shift, uint32_t bits, uint32_t value) {
+    const uint32_t mask = ((1u << bits) - 1) << shift;
+    s->regs[word] = (uint32_t(s->regs[word]) & ~mask) | ((value << shift) & mask);
+}
+uint32_t LodFixed(float lod) { return uint32_t(std::clamp(lod, 0.0f, 15.99f) * 64.0f) & 0x3FF; }
+} // namespace
+
+// void GX2InitSampler(GX2Sampler*, GX2TexClampMode, GX2TexXYFilterMode)
+SNX_HLE("gx2", GX2InitSampler) {
+    auto* s = hle::ArgPtr<Sampler>(cpu, 0);
+    if (!s) return;
+    const uint32_t clamp = hle::ArgU32(cpu, 1) & 7, filter = hle::ArgU32(cpu, 2) & 1;
+    s->regs[0] = clamp | (clamp << 3) | (clamp << 6) | (filter << 9) | (filter << 12) | (filter << 17);
+    s->regs[1] = LodFixed(0.0f) | (LodFixed(14.0f) << 10);
+    s->regs[2] = 0;
+}
+SNX_HLE("gx2", GX2InitSamplerClamping) {
+    auto* s = hle::ArgPtr<Sampler>(cpu, 0);
+    PatchWord(s, 0, 0, 3, hle::ArgU32(cpu, 1));
+    PatchWord(s, 0, 3, 3, hle::ArgU32(cpu, 2));
+    PatchWord(s, 0, 6, 3, hle::ArgU32(cpu, 3));
+}
+SNX_HLE("gx2", GX2InitSamplerXYFilter) {
+    auto* s = hle::ArgPtr<Sampler>(cpu, 0);
+    PatchWord(s, 0, 9, 3, hle::ArgU32(cpu, 1));    // mag
+    PatchWord(s, 0, 12, 3, hle::ArgU32(cpu, 2));   // min
+}
+SNX_HLE("gx2", GX2InitSamplerZMFilter) {
+    auto* s = hle::ArgPtr<Sampler>(cpu, 0);
+    PatchWord(s, 0, 15, 2, hle::ArgU32(cpu, 1));
+    PatchWord(s, 0, 17, 2, hle::ArgU32(cpu, 2));
+}
+SNX_HLE("gx2", GX2InitSamplerBorderType) { PatchWord(hle::ArgPtr<Sampler>(cpu, 0), 0, 22, 2, hle::ArgU32(cpu, 1)); }
+SNX_HLE("gx2", GX2InitSamplerDepthCompare) { PatchWord(hle::ArgPtr<Sampler>(cpu, 0), 0, 26, 3, hle::ArgU32(cpu, 1)); }
+// void GX2InitSamplerLOD(GX2Sampler*, float minLod, float maxLod, float lodBias)
+SNX_HLE("gx2", GX2InitSamplerLOD) {
+    auto* s = hle::ArgPtr<Sampler>(cpu, 0);
+    PatchWord(s, 1, 0, 10, LodFixed(hle::ArgF32(cpu, 0)));
+    PatchWord(s, 1, 10, 10, LodFixed(hle::ArgF32(cpu, 1)));
+    PatchWord(s, 1, 20, 12, uint32_t(int32_t(hle::ArgF32(cpu, 2) * 64.0f)) & 0xFFF);
+}
+
+// ===========================================================================
+// Draws
+// ===========================================================================
+// void GX2DrawEx(GX2PrimitiveMode, uint32 count, uint32 firstVertex, uint32 numInstances)
+SNX_HLE("gx2", GX2DrawEx) {
+    const uint32_t mode = hle::ArgU32(cpu, 0), count = hle::ArgU32(cpu, 1);
+    const uint32_t first = hle::ArgU32(cpu, 2), instances = hle::ArgU32(cpu, 3);
+    Emit([&](Writer& w) {
+        w.SetConfigReg(reg::VGT_PRIMITIVE_TYPE, mode);
+        const uint32_t base[2] = {reg::SQ_VTX_BASE_VTX_LOC - kCtlConstBase, first};
+        w.Packet3(kSetCtlConst, base);
+        w.Packet3(kNumInstances, {instances});
+        w.Packet3(kDrawIndexAuto, {count, 2 /* DI_SRC_SEL_AUTO_INDEX */});
+    });
+}
+
+namespace {
+void DrawIndexed(GuestCPU* cpu, uint32_t base_instance) {
+    const uint32_t mode = hle::ArgU32(cpu, 0), count = hle::ArgU32(cpu, 1);
+    const uint32_t index_type = hle::ArgU32(cpu, 2), indices = hle::ArgU32(cpu, 3);
+    const uint32_t first = hle::ArgU32(cpu, 4), instances = hle::ArgU32(cpu, 5);
+    // GX2IndexType: bit0 = 32-bit, value >= 4 = big-endian (needs swapping).
+    const uint32_t vgt_index_type = (index_type & 1) | (index_type >= 4 ? (index_type & 1 ? 2u : 1u) << 2 : 0u);
+    Emit([&](Writer& w) {
+        w.SetConfigReg(reg::VGT_PRIMITIVE_TYPE, mode);
+        const uint32_t base[3] = {reg::SQ_VTX_BASE_VTX_LOC - kCtlConstBase, first, base_instance};
+        w.Packet3(kSetCtlConst, base);
+        w.Packet3(kIndexType, {vgt_index_type});
+        w.Packet3(kNumInstances, {instances});
+        w.Packet3(kDrawIndex2, {0xFFFFFFFFu, indices, 0, count, 0 /* DI_SRC_SEL_DMA */});
+    });
+}
+} // namespace
+
+// void GX2DrawIndexedEx(mode, count, GX2IndexType, const void* indices, firstVertex, numInstances)
+SNX_HLE("gx2", GX2DrawIndexedEx) { DrawIndexed(cpu, 0); }
+SNX_HLE("gx2", GX2DrawIndexedEx2) { DrawIndexed(cpu, hle::ArgU32(cpu, 6)); }
+
+SNX_HLE("gx2", GX2SetPrimitiveRestartIndex) {}   // TODO: VGT_MULTI_PRIM_IB_RESET_INDX
+
+// ===========================================================================
+// Display lists
+// ===========================================================================
+// void GX2BeginDisplayListEx(void* list, uint32 bytes, BOOL profiling)
+SNX_HLE("gx2", GX2BeginDisplayListEx) {
+    auto& c = Ctx();
+    std::lock_guard lock(c.mutex);
+    c.writer.BeginGuestList(hle::ArgPtr<uint8_t>(cpu, 0), hle::ArgU32(cpu, 0), hle::ArgU32(cpu, 1));
+}
+SNX_HLE("gx2", GX2BeginDisplayList) {
+    auto& c = Ctx();
+    std::lock_guard lock(c.mutex);
+    c.writer.BeginGuestList(hle::ArgPtr<uint8_t>(cpu, 0), hle::ArgU32(cpu, 0), hle::ArgU32(cpu, 1));
+}
+
+// uint32 GX2EndDisplayList(void* list) -> bytes used
+SNX_HLE("gx2", GX2EndDisplayList) {
+    auto& c = Ctx();
+    std::lock_guard lock(c.mutex);
+    hle::Return(cpu, c.writer.EndGuestList());
+}
+
+// BOOL GX2GetCurrentDisplayList(void** list, uint32* size)
+SNX_HLE("gx2", GX2GetCurrentDisplayList) {
+    auto& c = Ctx();
+    std::lock_guard lock(c.mutex);
+    if (!c.writer.InGuestList()) {
+        hle::Return(cpu, 0);
+        return;
+    }
+    if (hle::ArgU32(cpu, 0)) Mem().Write<uint32_t>(hle::ArgU32(cpu, 0), c.writer.GuestListAddr());
+    if (hle::ArgU32(cpu, 1)) Mem().Write<uint32_t>(hle::ArgU32(cpu, 1), c.writer.GuestListSize());
+    hle::Return(cpu, 1);
+}
+
+// void GX2CallDisplayList(const void* list, uint32 bytes)
+SNX_HLE("gx2", GX2CallDisplayList) {
+    const uint32_t addr = hle::ArgU32(cpu, 0), bytes = hle::ArgU32(cpu, 1);
+    Emit([&](Writer& w) { w.Packet3(kIndirectBufferPriv, {addr, 0, bytes / 4}); });
+}
+SNX_HLE("gx2", GX2DirectCallDisplayList) {
+    const uint32_t addr = hle::ArgU32(cpu, 0), bytes = hle::ArgU32(cpu, 1);
+    Emit([&](Writer& w) { w.Packet3(kIndirectBufferPriv, {addr, 0, bytes / 4}); });
+}
+
+// void GX2CopyDisplayList(const void* list, uint32 bytes) — inline copy into the current target
+SNX_HLE("gx2", GX2CopyDisplayList) {
+    const void* src = hle::ArgPtr<const void>(cpu, 0);
+    const uint32_t bytes = hle::ArgU32(cpu, 1);
+    if (src) Emit([&](Writer& w) { w.Raw(src, bytes); });
+}
+
+// void GX2PatchDisplayList(void* list, GX2PatchShaderType, uint32 byteOffset, void* shader)
+// The dword at `byteOffset` is the shader-start register value of a
+// SET_CONTEXT_REG packet; replace it with the new shader's program address.
+SNX_HLE("gx2", GX2PatchDisplayList) {
+    const uint32_t list = hle::ArgU32(cpu, 0), type = hle::ArgU32(cpu, 1);
+    const uint32_t offset = hle::ArgU32(cpu, 2), shader = hle::ArgU32(cpu, 3);
+    uint32_t program = 0, size = 0;
+    switch (type) {
+    case 1:
+        program = Mem().Read<uint32_t>(shader + offsetof(FetchShader, program));
+        size = Mem().Read<uint32_t>(shader + offsetof(FetchShader, size));
+        break;
+    case 2:
+        program = Mem().Read<uint32_t>(shader + offsetof(VertexShader, program));
+        size = Mem().Read<uint32_t>(shader + offsetof(VertexShader, size));
+        break;
+    case 3:
+        program = Mem().Read<uint32_t>(shader + offsetof(PixelShader, program));
+        size = Mem().Read<uint32_t>(shader + offsetof(PixelShader, size));
+        break;
+    default: SNX_WARN("gx2", "GX2PatchDisplayList: unsupported shader type %u", type); return;
+    }
+    NoteProgram(program, size);
+    Mem().Write<uint32_t>(list + offset, program >> 8);
+}
+
+// Context state shadowing (save/restore of the whole register file). Our
+// processor keeps state across lists, so these are accepted as no-ops for
+// now. TODO: snapshot GpuState into a host-side table keyed by the address.
+SNX_HLE("gx2", GX2SetupContextStateEx) {}
+SNX_HLE("gx2", GX2SetContextState) {}
+SNX_HLE("gx2", GX2GetContextStateDisplayList) {
+    if (hle::ArgU32(cpu, 1)) Mem().Write<uint32_t>(hle::ArgU32(cpu, 1), 0);
+    if (hle::ArgU32(cpu, 2)) Mem().Write<uint32_t>(hle::ArgU32(cpu, 2), 0);
+}
+SNX_HLE("gx2", GX2SetDefaultState) {
+    Emit([](Writer& w) {
+        w.SetContextReg(reg::CB_TARGET_MASK, 0xF);
+        w.SetContextReg(reg::DB_DEPTH_CONTROL, (3u << 4) | 0x6);   // LEQUAL, test+write
+        w.SetContextReg(reg::PA_SU_SC_MODE_CNTL, 0);
+        w.SetContextReg(reg::CB_COLOR_CONTROL, 0);
+    });
+}
+
+// ===========================================================================
+// Cache invalidation: the only signal we get that the CPU changed GPU data
+// ===========================================================================
+// void GX2Invalidate(GX2InvalidateMode, void* buffer, uint32 size)
+SNX_HLE("gx2", GX2Invalidate) {
+    const uint32_t mode = hle::ArgU32(cpu, 0), addr = hle::ArgU32(cpu, 1), size = hle::ArgU32(cpu, 2);
+    Emit([&](Writer& w) { w.Packet3(kHleInvalidate, {mode, addr, size}); });
+}
+
+// --- Misc --------------------------------------------------------------------
+SNX_HLE("gx2", GX2SetAAMode) {}
+SNX_HLE("gx2", GX2SetSurfaceSwizzle) {}
+SNX_HLE("gx2", GX2DebugTagUserString) {}
+SNX_HLE("gx2", GX2DebugTagUserStringVA) {}
+SNX_HLE("gx2", GX2SetSpecialState) {}
+SNX_HLE("gx2", GX2SetRasterizerClipControl) {}
+SNX_HLE("gx2", GX2SetLineWidth) {}
+SNX_HLE("gx2", GX2SetPointSize) {}
+SNX_HLE("gx2", GX2GPUTimeToCPUTime) { hle::Return64(cpu, hle::ArgU64(cpu, 0)); }
+SNX_HLE("gx2", GX2QueryBegin) {}
+SNX_HLE("gx2", GX2QueryEnd) {}
+// BOOL GX2QueryGetOcclusionResult(GX2QueryData*, uint64* result): report "visible"
+SNX_HLE("gx2", GX2QueryGetOcclusionResult) {
+    if (hle::ArgU32(cpu, 1)) Mem().Write<uint64_t>(hle::ArgU32(cpu, 1), 1000);
+    hle::Return(cpu, 1);
+}
+
+// void GX2CalcSurfaceSizeAndAlignment(GX2Surface*)
+// Conservative stand-in for AddrLib: pads to 64x64 macro tiles. Over-sized
+// allocations are harmless (render targets live in GPU memory on Switch);
+// what matters is that sizes we report and sizes we later read agree.
+// TODO: port AddrLib's R600 path for bit-exact sizes (needed for GX2CopySurface
+// into game-allocated memory and for textures created at runtime).
+SNX_HLE("gx2", GX2CalcSurfaceSizeAndAlignment) {
+    auto* s = hle::ArgPtr<Surface>(cpu, 0);
+    if (!s) return;
+    const auto info_bytes = [&]() -> uint32_t {
+        const uint32_t base = uint32_t(s->format) & 0x3F;
+        if (base >= 0x31 && base <= 0x35) return (base == 0x31 || base == 0x34) ? 8 : 16;   // per 4x4 block
+        switch (base) {
+        case 0x01: return 1;
+        case 0x05: case 0x06: case 0x07: case 0x08: case 0x0A: case 0x0B: return 2;
+        case 0x1D: case 0x1E: case 0x1F: case 0x20: return 8;
+        case 0x22: case 0x23: return 16;
+        default: return 4;
+        }
+    }();
+    const bool bc = ((uint32_t(s->format) & 0x3F) >= 0x31);
+    const uint32_t w = bc ? (uint32_t(s->width) + 3) / 4 : uint32_t(s->width);
+    const uint32_t h = bc ? (uint32_t(s->height) + 3) / 4 : uint32_t(s->height);
+    const bool linear = uint32_t(s->tile_mode) == uint32_t(TileMode::LinearAligned) ||
+                        uint32_t(s->tile_mode) == uint32_t(TileMode::LinearSpecial);
+    const uint32_t align_px = linear ? 64 : 64;
+    const uint32_t pitch = (w + align_px - 1) & ~(align_px - 1);
+    const uint32_t height = (h + 63) & ~63u;
+    const uint32_t depth = std::max<uint32_t>(1, s->depth);
+    s->pitch = bc ? pitch * 4 : pitch;
+    s->image_size = pitch * height * info_bytes * depth;
+    s->alignment = 0x2000;
+    if (uint32_t(s->tile_mode) == uint32_t(TileMode::Default)) s->tile_mode = uint32_t(TileMode::Tiled2DThin1);
+    // Mip chain: each level a quarter, rounded up to the alignment.
+    uint32_t mip_total = 0;
+    for (uint32_t level = 1; level < std::min<uint32_t>(s->mip_levels, 14); ++level) {
+        const uint32_t lw = std::max<uint32_t>(1, pitch >> level), lh = std::max<uint32_t>(1, height >> level);
+        s->mip_level_offset[level - 1] = mip_total;
+        mip_total += ((lw * lh * info_bytes * depth) + 0x1FFF) & ~0x1FFFu;
+    }
+    s->mipmap_size = mip_total;
+}
+
+} // namespace splatnx::gx2
