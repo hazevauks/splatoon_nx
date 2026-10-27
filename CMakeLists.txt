@@ -162,6 +162,26 @@ if(SPLATNX_SWITCH)
     nx_create_nro(splatoon_nx
         NACP splatoon_nx.nacp
         ROMFS splatnx_romfs)
+
+    # --- SD card staging -----------------------------------------------------
+    # Mirrors the SD card layout so the folder can be copied as-is to the root
+    # of the card. The game build and the bootstrap build get distinct names
+    # so both can sit side by side in hbmenu. Empty value disables staging.
+    set(SPLATNX_SD_CARD_DIR "${CMAKE_SOURCE_DIR}/SD_CARD" CACHE PATH
+        "SD card staging folder (copy its contents to the root of the card)")
+    if(SPLATNX_SD_CARD_DIR)
+        if(SPLATNX_GENERATED_DIR)
+            set(SPLATNX_SD_NRO splatoon_nx.nro)
+        else()
+            set(SPLATNX_SD_NRO splatoon_nx_bootstrap.nro)
+        endif()
+        add_custom_command(TARGET splatoon_nx_nro POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${SPLATNX_SD_CARD_DIR}/switch/splatoon_nx"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_CURRENT_BINARY_DIR}/splatoon_nx.nro"
+                "${SPLATNX_SD_CARD_DIR}/switch/splatoon_nx/${SPLATNX_SD_NRO}"
+            COMMENT "Staging ${SPLATNX_SD_NRO} in ${SPLATNX_SD_CARD_DIR}")
+    endif()
 endif()
 
 # -----------------------------------------------------------------------------

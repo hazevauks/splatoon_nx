@@ -57,15 +57,49 @@ cmake --build build-host
 
 ## Instalação no Switch
 
-```
-sdmc:/switch/splatoon_nx/splatoon_nx.nro
-sdmc:/switch/splatoon_nx/game.wua            ← seu dump (ou game/{code,content,meta})
-sdmc:/switch/splatoon_nx/shadercache.bin     ← gerado pelo pipeline de shaders
-sdmc:/switch/splatoon_nx/mods/content/...    ← opcional, sobrepõe o jogo
+Pré-requisito: Switch com Atmosphère (CFW) e hbmenu.
+
+### Pasta `SD_CARD` (staging)
+
+Todo build do Switch copia o NRO para `SD_CARD/` na raiz do projeto, que
+espelha o cartão SD (ignorada pelo git). Desativar com
+`-DSPLATNX_SD_CARD_DIR=`.
+
+| Build | Arquivo em `SD_CARD/switch/splatoon_nx/` |
+|---|---|
+| `build-nx-game` (com código do jogo) | `splatoon_nx.nro` |
+| `build-nx` (bootstrap, tela de teste) | `splatoon_nx_bootstrap.nro` |
+
+O jogo é copiado uma única vez, à mão (o `.wua` é lido direto do SD, sem
+extrair):
+
+```bash
+cp "Splatoon (USA) (En,Fr,Es) (Rev 2).wua" SD_CARD/switch/splatoon_nx/game.wua
 ```
 
-Abra em **modo title-takeover** (segure R ao abrir qualquer jogo → hbmenu).
-Logs em `sdmc:/switch/splatoon_nx/logs/`.
+Depois, copie **o conteúdo** de `SD_CARD/` para a raiz do cartão (mesclando
+com a pasta `switch/` existente). Layout final:
+
+```
+sdmc:/switch/splatoon_nx/splatoon_nx.nro
+sdmc:/switch/splatoon_nx/splatoon_nx_bootstrap.nro
+sdmc:/switch/splatoon_nx/game.wua            ← seu dump (ou game/{code,content,meta})
+sdmc:/switch/splatoon_nx/shadercache.bin     ← gerado pelo pipeline de shaders (ainda não existe)
+sdmc:/switch/splatoon_nx/mods/content/...    ← opcional, sobrepõe o jogo
+sdmc:/switch/splatoon_nx/logs/               ← criado pelo NRO
+sdmc:/switch/splatoon_nx/save/               ← criado pelo NRO
+```
+
+O `.wua` tem ~1,5 GiB, então funciona em cartão FAT32 (limite de 4 GiB por
+arquivo) ou exFAT. Para atualizar só o NRO, use o nxlink
+(`nxlink -s SD_CARD/switch/splatoon_nx/splatoon_nx.nro`, com o hbmenu
+aberto e pressionando Y) em vez de tirar o cartão.
+
+### Executar
+
+Abra em **modo title-takeover**: segure R ao abrir qualquer jogo instalado →
+hbmenu → *Splatoon NX*. Pelo álbum (modo applet) só há ~440 MiB e o NRO
+recusa iniciar. Logs em `sdmc:/switch/splatoon_nx/logs/`.
 
 ## Código do jogo (recompilação)
 
