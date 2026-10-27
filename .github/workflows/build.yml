@@ -29,8 +29,12 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # The devkita64 image usually ships these; only hit pkg.devkitpro.org
+      # (which sometimes answers 403 to CI runners) when one is missing.
       - name: Portlibs
-        run: dkp-pacman -Sy --needed --noconfirm switch-zlib switch-libzstd
+        run: |
+          dkp-pacman -Q switch-zlib switch-libzstd \
+            || dkp-pacman -Sy --needed --noconfirm switch-zlib switch-libzstd
 
       - name: Configure
         run: cmake -B build -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE=$DEVKITPRO/cmake/Switch.cmake
