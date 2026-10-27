@@ -268,7 +268,7 @@ SNX_HLE("gx2", GX2SetColorControl) {
 //     frontCompare, frontPass, frontZFail, frontFail, backCompare, backPass, backZFail, backFail)
 // Args 8+ are passed on the guest stack (r1 + 8 + 4*n): only 8 GPRs are used for arguments.
 SNX_HLE("gx2", GX2SetDepthStencilControl) {
-    auto stack_arg = [&](int n) { return Mem().Read<uint32_t>(cpu->gpr[1] + 8 + 4 * n); };
+    auto stack_arg = [&](int n) { return Mem().Read<uint32_t>(cpu->r[1] + 8 + 4 * n); };
     uint32_t v = 0;
     v |= hle::ArgU32(cpu, 3) ? 1u : 0u;                 // STENCIL_ENABLE
     v |= hle::ArgU32(cpu, 0) ? 2u : 0u;                 // Z_ENABLE
@@ -289,7 +289,7 @@ SNX_HLE("gx2", GX2SetDepthStencilControl) {
 // void GX2SetPolygonControl(frontFace, cullFront, cullBack, polyMode, modeFront, modeBack,
 //                           offsetFront, offsetBack, offsetPointLine)
 SNX_HLE("gx2", GX2SetPolygonControl) {
-    auto stack_arg = [&](int n) { return Mem().Read<uint32_t>(cpu->gpr[1] + 8 + 4 * n); };
+    auto stack_arg = [&](int n) { return Mem().Read<uint32_t>(cpu->r[1] + 8 + 4 * n); };
     uint32_t v = 0;
     v |= hle::ArgU32(cpu, 1) ? 1u : 0u;                 // CULL_FRONT
     v |= hle::ArgU32(cpu, 2) ? 2u : 0u;                 // CULL_BACK

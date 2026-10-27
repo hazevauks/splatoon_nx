@@ -10,7 +10,7 @@ esse C++ rodar no Switch: memória, sistema operacional (Cafe OS), gráficos,
                      ┌───────────────────────────────────────────────┐
   Gambit.rpx ──RebrewU──▶ C++ gerado (gen/, NUNCA no git)            │
                      │   lê/escreve memória via rebrewu_mem_base       │
-                     │   chama imports via rebrewu_call_import         │
+                     │   chama imports via trampolins pré-link (rbrew_dispatch) │
                      └──────────────┬────────────────────────────────┘
                                     │ GuestCPU* (r3..r10, f1..f8)
        ┌────────────────────────────┼─────────────────────────────────┐
@@ -178,7 +178,7 @@ de 3 ms (o AX do Wii U gera frames de 48 kHz a cada 3 ms) e latência alvo de
 | Paired singles | `ps_*` do Espresso (2×float) são muito usados em math | mapear para NEON `float32x2_t` no codegen |
 | Ponto flutuante | `frsp`, FPSCR, NaN/denormais | contração FMA desligada; flags FPSCR só onde o jogo lê |
 | Endianness | swap em todo acesso | `REV` é 1 ciclo; evitar swaps redundantes em buffers GPU (cache) |
-| Imports | `rebrewu_call_import` busca string a cada chamada | cache por call site no codegen |
+| Despacho | `rbrew_dispatch` (20k sites de chamada indireta) faz hash O(1); imports caem no registro HLE com `shared_mutex` | congelar o registro HLE após o boot (sem lock) ou pré-resolver trampolins numa tabela densa |
 | GPU | shaders só offline | harvest + cache; tradução no PC |
 | Memória | 1,2 GiB guest + GPU | title-takeover obrigatório; MEM2 configurável |
 | Tiling | texturas Latte em macro-tiling 2D | detile no load (CPU) uma vez; depois cache |

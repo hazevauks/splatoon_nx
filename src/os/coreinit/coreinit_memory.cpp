@@ -118,11 +118,14 @@ void InitCafeHeaps(uint32_t mem2_free_start, uint32_t mem2_end, uint32_t mem1_ba
         {"MEMAllocFromDefaultHeapEx", &DefaultAllocEx},
         {"MEMFreeToDefaultHeap", &DefaultFree},
     };
-    for (const auto& p : ptrs) {
-        const uint32_t var = Mem().RuntimeAlloc(4, 4);
-        Mem().Write<uint32_t>(var, hle::MakeHostThunk(p.fn));
-        hle::RegisterDataImport("coreinit", p.name, var);
-    }
+    for (const auto& p : ptrs) hle::RegisterDataImport("coreinit", p.name, hle::MakeHostThunk(p.fn));
+    // GHS C runtime globals. _iob (the FILE table) is an *array* living in
+    // coreinit; only stdio debug paths touch it — left 0 for now.
+    hle::RegisterDataImport("coreinit", "__gh_FOPEN_MAX", 20);
+    hle::RegisterDataImport("coreinit", "__atexit_cleanup", 0);
+    hle::RegisterDataImport("coreinit", "__cpp_exception_init_ptr", 0);
+    hle::RegisterDataImport("coreinit", "__cpp_exception_cleanup_ptr", 0);
+    hle::RegisterDataImport("coreinit", "_iob", 0);
     SNX_INFO("heap", "MEM2 default heap 0x%08x-0x%08x (%u MiB)", mem2_free_start, mem2_end,
              (mem2_end - mem2_free_start) >> 20);
 }

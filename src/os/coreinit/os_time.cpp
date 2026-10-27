@@ -176,8 +176,8 @@ private:
             mutexUnlock(&m_);
 
             PrepareCallbackCPU(cpu, stack_top_);
-            cpu.gpr[3] = alarm;
-            cpu.gpr[4] = 0;   // OSContext* — not emulated
+            cpu.r[3] = alarm;
+            cpu.r[4] = 0;   // OSContext* — not emulated
             hle::CallGuest(&cpu, callback);
 
             mutexLock(&m_);
@@ -243,7 +243,7 @@ std::string FormatGuest(const char* fmt, const GuestCPU* cpu, int first_int_reg)
         if (!*p) break;
         spec += *p;
         char buf[256];
-        const uint32_t iv = ireg < 11 ? cpu->gpr[ireg] : 0;
+        const uint32_t iv = ireg < 11 ? cpu->r[ireg] : 0;
         switch (*p) {
         case '%': out += '%'; continue;
         case 's': {
@@ -253,13 +253,13 @@ std::string FormatGuest(const char* fmt, const GuestCPU* cpu, int first_int_reg)
             continue;
         }
         case 'f': case 'g': case 'e': case 'F': case 'G': case 'E':
-            std::snprintf(buf, sizeof(buf), spec.c_str(), freg < 9 ? cpu->fpr[freg] : 0.0);
+            std::snprintf(buf, sizeof(buf), spec.c_str(), freg < 9 ? cpu->f[freg] : 0.0);
             ++freg;
             break;
         default:
             if (spec.find("ll") != std::string::npos) {   // 64-bit: aligned register pair
                 if ((ireg - 3) & 1) ++ireg;
-                const uint64_t v = ireg < 10 ? (uint64_t(cpu->gpr[ireg]) << 32) | cpu->gpr[ireg + 1] : 0;
+                const uint64_t v = ireg < 10 ? (uint64_t(cpu->r[ireg]) << 32) | cpu->r[ireg + 1] : 0;
                 std::snprintf(buf, sizeof(buf), spec.c_str(), (unsigned long long)v);
                 ireg += 2;
             } else {

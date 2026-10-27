@@ -26,7 +26,7 @@ std::string Key(std::string_view module, std::string_view symbol) {
 struct Registry {
     std::shared_mutex mutex;
     std::unordered_map<std::string, HleFn> functions;
-    std::unordered_map<std::string, uint32_t> data_imports;
+    std::unordered_map<std::string, uint32_t> data_imports;   // module.symbol -> variable value
     std::unordered_map<uint32_t, HleFn> by_address;          // import stubs + host thunks
     std::unordered_map<uint32_t, std::string> stub_names;    // for diagnostics
     std::unordered_set<std::string> warned;
@@ -45,12 +45,12 @@ void UnimplementedStub(GuestCPU* cpu) {
         auto& r = R();
         std::unique_lock lock(r.mutex);
         if (!r.warned.insert(name).second) {
-            cpu->gpr[3] = 0;
+            cpu->r[3] = 0;
             return;
         }
     }
     SNX_WARN("hle", "unimplemented: %s (lr=0x%08x) -> returning 0", name, cpu->lr);
-    cpu->gpr[3] = 0;
+    cpu->r[3] = 0;
 }
 
 } // namespace
@@ -73,18 +73,45 @@ HleFn FindOrStub(std::string_view module, std::string_view symbol) {
     return fn ? fn : &UnimplementedStub;
 }
 
-void BindImportStubs(const loader::RpxImage& image) {
+void BindImports(const loader::RpxImage& image) {
     auto& r = R();
     int bound = 0, missing = 0;
-    for (const auto& imp : image.Imports()) {
-        if (imp.is_data) continue;
-        HleFn fn = Find(imp.module, imp.name);
+    auto bind = [&](uint32_t addr, const std::string& module, const std::string& name) {
+        HleFn fn = Find(module, name);
         std::unique_lock lock(r.mutex);
-        r.stub_names[imp.stub_addr] = Key(imp.module, imp.name);
-        r.by_address[imp.stub_addr] = fn ? fn : &UnimplementedStub;
-        (fn ? bound : missing)++;
+        r.stub_names[addr] = Key(module, name);
+        r.by_address[addr] = fn ? fn : &UnimplementedStub;
+        return fn != nullptr;
+    };
+    auto write_data = [&](uint32_t addr, const std::string& module, const std::string& name) {
+        uint32_t value = 0;
+        bool known;
+        {
+            std::shared_lock lock(r.mutex);
+            auto it = r.data_imports.find(Key(module, name));
+            known = it != r.data_imports.end();
+            if (known) value = it->second;
+        }
+        if (!known) SNX_WARN("hle", "data import %s.%s has no value (left 0)", module.c_str(), name.c_str());
+        if (os::Mem().IsCommitted(addr, 4)) os::Mem().Write<uint32_t>(addr, value);
+    };
+
+    // Loader-area stubs (0xC000xxxx): what relocated data pointers resolve to.
+    for (const auto& imp : image.Imports()) {
+        if (imp.is_data) write_data(imp.stub_addr, imp.module, imp.name);
+        else bind(imp.stub_addr, imp.module, imp.name);
     }
-    SNX_INFO("hle", "import stubs: %d implemented, %d stubbed", bound, missing);
+    // Pre-link aliases: what the recompiled code actually calls / reads.
+    int data = 0;
+    for (const auto& a : image.ImportAliases()) {
+        if (a.is_data) {
+            write_data(a.address, a.module, a.name);
+            ++data;
+        } else {
+            (bind(a.address, a.module, a.name) ? bound : missing)++;
+        }
+    }
+    SNX_INFO("hle", "imports: %d trampolines implemented, %d stubbed, %d data variables", bound, missing, data);
 }
 
 HleFn FindByStubAddress(uint32_t guest_addr) {
@@ -94,17 +121,10 @@ HleFn FindByStubAddress(uint32_t guest_addr) {
     return it == r.by_address.end() ? nullptr : it->second;
 }
 
-void RegisterDataImport(std::string_view module, std::string_view symbol, uint32_t guest_addr) {
+void RegisterDataImport(std::string_view module, std::string_view symbol, uint32_t value) {
     auto& r = R();
     std::unique_lock lock(r.mutex);
-    r.data_imports[Key(module, symbol)] = guest_addr;
-}
-
-uint32_t FindDataImport(std::string_view module, std::string_view symbol) {
-    auto& r = R();
-    std::shared_lock lock(r.mutex);
-    auto it = r.data_imports.find(Key(module, symbol));
-    return it == r.data_imports.end() ? 0 : it->second;
+    r.data_imports[Key(module, symbol)] = value;
 }
 
 uint32_t MakeHostThunk(HleFn fn) {
@@ -157,17 +177,6 @@ void rebrewu_call_import(const char* module, const char* symbol, GuestCPU* cpu) 
         fn = FindOrStub(module, symbol);
     }
     fn(cpu);
-}
-
-void rebrewu_init(void* /*mem*/, size_t /*mem_size*/) {
-    // Guest memory is owned by os::GuestMemory; nothing to do.
-}
-
-void rebrewu_shutdown(void) {}
-
-// Weak default used in bootstrap mode (no generated code linked).
-__attribute__((weak)) void splatnx_guest_call(GuestCPU* cpu, uint32_t addr) {
-    SNX_ERROR("hle", "no recompiled code for guest function 0x%08x (lr=0x%08x)", addr, cpu->lr);
 }
 
 } // extern "C"

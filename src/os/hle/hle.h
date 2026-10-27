@@ -33,16 +33,19 @@ void Register(std::string_view module, std::string_view symbol, HleFn fn);
 /// Registered function, or a per-symbol logging stub (never nullptr).
 [[nodiscard]] HleFn FindOrStub(std::string_view module, std::string_view symbol);
 
-/// Bind every import stub address of the RPX to its HLE function so that
-/// indirect calls through function pointers (e.g. a .data table holding
-/// &memcpy) can be dispatched by address.
-void BindImportStubs(const loader::RpxImage& image);
+/// Bind every import of the RPX to its HLE function — both the loader-area
+/// stub (0xC000xxxx, what relocated data pointers resolve to) and the
+/// pre-link trampoline the recompiled code calls — and write the values of
+/// data imports (variables such as coreinit::MEMAllocFromDefaultHeap) at
+/// their stub slot and pre-link address. Call after guest memory is
+/// committed and every RegisterDataImport is done.
+void BindImports(const loader::RpxImage& image);
 [[nodiscard]] HleFn FindByStubAddress(uint32_t guest_addr);
 
-/// Guest address for a data import (e.g. coreinit::MEMAllocFromDefaultHeap,
-/// a *variable* holding a function pointer). Allocated in the runtime region.
-void RegisterDataImport(std::string_view module, std::string_view symbol, uint32_t guest_addr);
-[[nodiscard]] uint32_t FindDataImport(std::string_view module, std::string_view symbol);
+/// Value of a data import (a coreinit global variable). On Cafe the loader
+/// links the code to the RPL's variable; recompiled code reads the import
+/// slot itself, so the variable's *value* is stored there.
+void RegisterDataImport(std::string_view module, std::string_view symbol, uint32_t value);
 
 /// Call a guest function (thread entry points, alarm/callback pointers).
 /// Import stubs are routed straight to their HLE implementation.
@@ -54,21 +57,21 @@ void CallGuest(GuestCPU* cpu, uint32_t addr);
 uint32_t MakeHostThunk(HleFn fn);
 
 // --- Argument helpers ------------------------------------------------------
-inline uint32_t ArgU32(const GuestCPU* c, int i) { return c->gpr[3 + i]; }
-inline int32_t ArgS32(const GuestCPU* c, int i) { return int32_t(c->gpr[3 + i]); }
+inline uint32_t ArgU32(const GuestCPU* c, int i) { return c->r[3 + i]; }
+inline int32_t ArgS32(const GuestCPU* c, int i) { return int32_t(c->r[3 + i]); }
 /// 64-bit integer occupying register pair `first_reg_index` (0 => r3:r4).
 inline uint64_t ArgU64(const GuestCPU* c, int first_reg_index) {
-    return (uint64_t(c->gpr[3 + first_reg_index]) << 32) | c->gpr[4 + first_reg_index];
+    return (uint64_t(c->r[3 + first_reg_index]) << 32) | c->r[4 + first_reg_index];
 }
-inline double ArgF64(const GuestCPU* c, int i) { return c->fpr[1 + i]; }
-inline float ArgF32(const GuestCPU* c, int i) { return float(c->fpr[1 + i]); }
+inline double ArgF64(const GuestCPU* c, int i) { return c->f[1 + i]; }
+inline float ArgF32(const GuestCPU* c, int i) { return float(c->f[1 + i]); }
 
 template <typename T>
-inline T* ArgPtr(const GuestCPU* c, int i) { return os::Mem().Ptr<T>(c->gpr[3 + i]); }
+inline T* ArgPtr(const GuestCPU* c, int i) { return os::Mem().Ptr<T>(c->r[3 + i]); }
 
-inline void Return(GuestCPU* c, uint32_t v) { c->gpr[3] = v; }
-inline void Return64(GuestCPU* c, uint64_t v) { c->gpr[3] = uint32_t(v >> 32); c->gpr[4] = uint32_t(v); }
-inline void ReturnF(GuestCPU* c, double v) { c->fpr[1] = v; }
+inline void Return(GuestCPU* c, uint32_t v) { c->r[3] = v; }
+inline void Return64(GuestCPU* c, uint64_t v) { c->r[3] = uint32_t(v >> 32); c->r[4] = uint32_t(v); }
+inline void ReturnF(GuestCPU* c, double v) { c->f[1] = v; }
 
 struct AutoRegister {
     AutoRegister(const char* module, const char* symbol, HleFn fn) { Register(module, symbol, fn); }

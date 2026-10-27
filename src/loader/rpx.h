@@ -91,6 +91,21 @@ struct RpxExport {
     bool is_data = false;
 };
 
+/// Address the *code* uses for an import before the Cafe loader links it.
+///
+/// A `bl` cannot reach the 0xC000xxxx stub area from .text, so the GHS
+/// linker points each import call at a trampoline slot after .text
+/// (inside RPL_FILEINFO.textSize) and the console loader fills it in. Data
+/// imports are addressed the same way through lis/addi pairs. Statically
+/// recompiled code keeps these pre-link addresses, so the runtime must bind
+/// HLE functions — and place data-import values — at the alias addresses.
+struct RpxImportAlias {
+    uint32_t address = 0;
+    std::string module;
+    std::string name;
+    bool is_data = false;
+};
+
 struct RpxReloc {
     uint32_t target_section = 0;   // section the relocation patches
     uint32_t offset = 0;           // absolute guest address (r_offset)
@@ -130,6 +145,13 @@ public:
     [[nodiscard]] std::pair<uint32_t, uint32_t> AddressRange(bool code) const;
     /// [lowest, highest) of the .fimport/.dimport stub area (0xC000xxxx on Cafe).
     [[nodiscard]] std::pair<uint32_t, uint32_t> ImportRange() const;
+
+    /// Pre-link import addresses used by the code (see RpxImportAlias).
+    [[nodiscard]] std::vector<RpxImportAlias> ImportAliases() const;
+
+    /// End of the text area including the loader's trampolines
+    /// (0x02000000 + RPL_FILEINFO.textSize).
+    [[nodiscard]] uint32_t TextAreaEnd() const;
 
     /// Copy allocatable sections into guest memory and apply relocations.
     bool LoadInto(const Translate& translate, const ImportResolver& resolve, LoadStats* stats = nullptr) const;

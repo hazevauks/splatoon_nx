@@ -69,21 +69,83 @@ Logs em `sdmc:/switch/splatoon_nx/logs/`.
 
 ## Código do jogo (recompilação)
 
-1. Recompilador: [RebrewU](https://github.com/ApfelTeeSaft/RebrewU) (também
-   usado pelo SplatPC). Clone-o **fora** deste repositório.
-2. `rebrewu analyze --rpx Gambit.rpx` / `rebrewu recompile --rpx Gambit.rpx --output gen/`
-3. `cmake -B build-nx … -DSPLATNX_GENERATED_DIR=$(pwd)/gen`
-4. O C++ gerado precisa definir `splatnx_guest_call(GuestCPU*, uint32_t)`
-   (despacho de chamadas indiretas) — escreva o adaptador para a saída do
-   RebrewU em `gen/` ou peça ao recompilador.
+### Versão do jogo e perfil `agme-v16`
 
-⚠️ **Versão do jogo:** o dump desta máquina é **USA (AGME01,
-`0005000010176900`), title_version 16**. Os perfis do SplatPC
-(`profiles/agmp-v16.*`) são para **EUR (AGMP01) v16** — os endereços de
-função diferem; geraremos um perfil `agme-v16` próprio. O `.wua` também
-contém um `app.xml`/`cos.xml` de outro título (`0005001010060000`) na mesma
-pasta `code/`; as ferramentas ficam com o primeiro (o do Splatoon) e renomeiam
-duplicatas para `.dupN`.
+O dump desta máquina é **USA (AGME01, `0005000010176900`), title_version
+16**, e o `Gambit.rpx` dele é **byte-idêntico** ao EUR (AGMP01) v16 que o
+SplatPC suporta — SHA-256 `45ECD1ED…308E5`. O executável do Splatoon é
+region-free; as regiões diferem só no `content/`. (O `.wua` também traz um
+`app.xml`/`cos.xml` de outro título, `0005001010060000`, na mesma pasta
+`code/`; as ferramentas ficam com o primeiro, o do Splatoon, e renomeiam
+duplicatas para `.dupN`.)
+
+[`profiles/agme-v16.entries`](../profiles/agme-v16.entries) é a lista de
+inícios de função extras (`--analyzer-entries`) derivada **do próprio RPX**
+por [`tools/derive_entries.py`](../tools/derive_entries.py): endereços
+referenciados por relocação/dados ou alvos de `b` (tail call), precedidos
+por `blr`/`b`/`bctr`, menos os rótulos de jump table de uma auditoria base.
+O RebrewU re-verifica cada entrada. Resultado no analisador:
+
+| Perfil | Funções |
+|---|---|
+| nenhum | 94 988 |
+| SplatPC `agmp-v16` (curado) | 96 300 |
+| **`agme-v16` (nosso)** | **96 491** — contém as 96 300 + 191 que passam nas mesmas verificações |
+
+### Passo a passo
+
+1. Recompilador: o fork do RebrewU que vem no SplatPC (`recompiler/`, tem
+   `--analyzer-entries`, `--hooks` e shards). Clone **fora** deste repositório
+   e compile com o clang64 (o código assume os includes transitivos do MSVC,
+   daí o `-include algorithm`):
+
+   ```bash
+   git clone https://github.com/PC-PORTERS/SplatPC-Splatoon-Native-PC-Port ../SplatPC
+   cmake -S ../SplatPC/recompiler -B ../SplatPC/recompiler/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_FLAGS="-include algorithm"
+   cmake --build ../SplatPC/recompiler/build --target rebrewu
+   ```
+
+2. (Opcional) regenerar o perfil — só se o RPX mudar:
+
+   ```bash
+   ../SplatPC/recompiler/build/bin/rebrewu audit --rpx dump/<titulo>/code/Gambit.rpx -o gen-work/audit-base
+   python tools/derive_entries.py dump/<titulo>/code/Gambit.rpx profiles/agme-v16.entries gen-work/audit-base/inventory.json
+   ```
+
+3. Recompilar (~4 min, ~444 MB de C++ em 590 shards):
+
+   ```bash
+   ../SplatPC/recompiler/build/bin/rebrewu recompile --rpx dump/<titulo>/code/Gambit.rpx --analyzer-entries profiles/agme-v16.entries -o gen
+   ```
+
+4. Compilar o NRO com o jogo (shell do devkitPro; ~45 min a `-O2` em 4 núcleos;
+   `-DSPLATNX_GAME_OPT=-O3` troca o nível):
+
+   ```bash
+   cmake -B build-nx-game -G Ninja -DCMAKE_TOOLCHAIN_FILE=$DEVKITPRO/cmake/Switch.cmake -DSPLATNX_GENERATED_DIR=$PWD/gen
+   cmake --build build-nx-game -j4
+   ```
+
+### Como o código gerado se liga ao runtime
+
+* `#include <rebrewu_runtime.h>` resolve para **nosso**
+  [`src/runtime/rebrewu_runtime.h`](../src/runtime/rebrewu_runtime.h)
+  (`CPUState`, acessos BE à memória, comparações, `rlwinm`, `fctiwz`, e as
+  instruções *paired-single* decodificadas em tempo de compilação via
+  `rbrew_ps_constant<palavra>`), escrito a partir dos manuais do 750CL. O
+  header do port do SplatPC não tem licença e não é usado.
+* `Gambit_game_register` registra as ~96,5 mil funções numa tabela hash
+  (`src/runtime/rebrewu_runtime.cpp`); `rbrew_dispatch` / `rbrew_call_indirect`
+  consultam essa tabela e, se não acharem, o registro de HLE.
+* **Imports:** o código recompilado usa os endereços **pré-link** do RPX —
+  chamadas vão para trampolins em `0x02D0xxxx` e variáveis importadas (ex.:
+  `MEMAllocFromDefaultHeap` em `0x02D0B8F8`) são lidas ali também. O loader
+  extrai esses *aliases* das relocações (`REL24` e pares `HA/LO`,
+  `RpxImage::ImportAliases`), o HLE é ligado neles e os valores das variáveis
+  são escritos no endereço pré-link (`hle::BindImports`). Os stubs vazios que
+  o RebrewU gera em `0xC000xxxx` são ignorados no registro.
+* `Gambit_data.cpp` (cópia de `.rodata/.data`) é excluído do build: o loader
+  mapeia as seções direto do RPX.
 
 🚫 **Nunca** faça commit de `*.wua`, `*.rpx`, `dump/`, `gen/`, caches de
 shader ou qualquer arquivo derivado do jogo (o `.gitignore` já bloqueia).

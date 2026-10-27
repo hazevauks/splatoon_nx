@@ -71,11 +71,13 @@ void ThreadTrampoline(void* arg) {
 
     GuestCPU& cpu = t->cpu;
     std::memset(&cpu, 0, sizeof(cpu));
-    cpu.gpr[1] = (t->stack_top - 8) & ~7u;   // leave room for the back-chain word
-    cpu.gpr[2] = g_sda2_base;
-    cpu.gpr[13] = g_sda_base;
-    cpu.gpr[3] = t->argc;
-    cpu.gpr[4] = t->argv;
+    cpu.mem = Mem().Base();
+    rbrew_init_gqrs(&cpu);   // Cafe's per-thread quantization defaults
+    cpu.r[1] = (t->stack_top - 8) & ~7u;   // leave room for the back-chain word
+    cpu.r[2] = g_sda2_base;
+    cpu.r[13] = g_sda_base;
+    cpu.r[3] = t->argc;
+    cpu.r[4] = t->argv;
     cpu.lr = 0;
 
     if (OSThread* g = GuestStruct(t)) g->state = kThreadRunning;
@@ -83,7 +85,7 @@ void ThreadTrampoline(void* arg) {
     int32_t result;
     try {
         hle::CallGuest(&cpu, t->entry);
-        result = int32_t(cpu.gpr[3]);
+        result = int32_t(cpu.r[3]);
     } catch (const GuestThreadExit& e) {
         result = e.value;
     }
@@ -144,9 +146,11 @@ uint32_t CurrentThreadGuestAddr() { return tls_thread ? tls_thread->guest_addr :
 
 void PrepareCallbackCPU(GuestCPU& cpu, uint32_t stack_top) {
     std::memset(&cpu, 0, sizeof(cpu));
-    cpu.gpr[1] = (stack_top - 8) & ~7u;
-    cpu.gpr[2] = g_sda2_base;
-    cpu.gpr[13] = g_sda_base;
+    cpu.mem = Mem().Base();
+    rbrew_init_gqrs(&cpu);
+    cpu.r[1] = (stack_top - 8) & ~7u;
+    cpu.r[2] = g_sda2_base;
+    cpu.r[13] = g_sda_base;
 }
 
 void InitThreading(uint32_t sda_base, uint32_t sda2_base) {

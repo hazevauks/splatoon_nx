@@ -91,6 +91,8 @@ if(SPLATNX_SWITCH)
         src/os/memory/guest_heap.cpp
         src/os/hle/hle.cpp
         src/os/hle/system_libs.cpp
+        # Runtime interface of the recompiled code (CPUState, dispatch, PS ops)
+        src/runtime/rebrewu_runtime.cpp
         src/os/coreinit/os_thread.cpp
         src/os/coreinit/os_sync.cpp
         src/os/coreinit/os_time.cpp
@@ -121,16 +123,20 @@ if(SPLATNX_SWITCH)
 
     # --- Recompiled game code (optional until RebrewU output is available) ---
     if(SPLATNX_GENERATED_DIR)
-        file(GLOB_RECURSE SPLATNX_GEN_SOURCES CONFIGURE_DEPENDS
-             "${SPLATNX_GENERATED_DIR}/*.cpp" "${SPLATNX_GENERATED_DIR}/*.c")
+        file(GLOB SPLATNX_GEN_SOURCES CONFIGURE_DEPENDS "${SPLATNX_GENERATED_DIR}/*.cpp")
+        # *_data.cpp holds RebrewU's copy of .rodata/.data; the loader maps
+        # those sections from the RPX instead (with our import handling).
+        list(FILTER SPLATNX_GEN_SOURCES EXCLUDE REGEX "_data[.]cpp$")
         add_library(splatnx_game STATIC ${SPLATNX_GEN_SOURCES})
-        target_include_directories(splatnx_game PRIVATE src "${SPLATNX_GENERATED_DIR}")
+        # <rebrewu_runtime.h> resolves to our implementation in src/runtime.
+        target_include_directories(splatnx_game PRIVATE src/runtime src "${SPLATNX_GENERATED_DIR}")
         # PowerPC semantics: no FMA contraction (PPC rounds mul and add
         # separately unless the code used fmadd), wrapping signed overflow,
         # no strict-aliasing assumptions over guest memory. -w: generated
         # code is huge and noisy.
+        set(SPLATNX_GAME_OPT "-O2" CACHE STRING "Optimisation level for the recompiled code")
         target_compile_options(splatnx_game PRIVATE
-            -O3 -ffp-contract=off -fno-strict-aliasing -fwrapv -w)
+            ${SPLATNX_GAME_OPT} -ffp-contract=off -fno-strict-aliasing -fwrapv -w)
         target_compile_definitions(splatnx_game PRIVATE SPLATNX_GENERATED=1)
         target_link_libraries(splatoon_nx PRIVATE splatnx_game)
         target_compile_definitions(splatoon_nx PRIVATE SPLATNX_HAS_GAME_CODE=1)

@@ -18,6 +18,7 @@
 /dump/
 /gen/
 /harvest/
+/gen-work/
 shadercache*.bin
 
 # Build output

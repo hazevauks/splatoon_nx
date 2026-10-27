@@ -75,6 +75,15 @@ int main(int argc, char** argv) {
             std::printf("  %s %-12s %-40s @0x%08x\n", imp.is_data ? "D" : "F", imp.module.c_str(), imp.name.c_str(),
                         imp.stub_addr);
     }
+    const auto aliases = img->ImportAliases();
+    size_t data_aliases = 0;
+    for (const auto& a : aliases) data_aliases += a.is_data;
+    std::printf("import aliases (pre-link addresses used by code): %zu (%zu data), text area ends 0x%08x\n",
+                aliases.size(), data_aliases, img->TextAreaEnd());
+    if (show_imports) {
+        for (const auto& a : aliases)
+            std::printf("  %s %08x -> %s.%s\n", a.is_data ? "D" : "F", a.address, a.module.c_str(), a.name.c_str());
+    }
     std::printf("exports: %zu\n", img->Exports().size());
     std::printf("symbols: %zu\n", img->Symbols().size());
     if (show_symbols) {

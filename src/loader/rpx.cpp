@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <map>
+#include <optional>
 
 namespace splatnx::loader {
 
@@ -238,6 +240,87 @@ std::pair<uint32_t, uint32_t> RpxImage::AddressRange(bool code) const {
         hi = std::max(hi, s.addr + s.size);
     }
     return {lo == UINT32_MAX ? 0 : lo, hi};
+}
+
+uint32_t RpxImage::TextAreaEnd() const {
+    const auto [lo, hi] = AddressRange(true);
+    const uint32_t base = lo ? (lo & ~0xFFFFu) : 0x02000000u;
+    return std::max(hi, base + file_info_.text_size);
+}
+
+std::vector<RpxImportAlias> RpxImage::ImportAliases() const {
+    // Symbol index -> import identity.
+    auto import_of = [&](const RpxReloc& r) -> const RpxSymbol* {
+        size_t base = 0;
+        while (base < symbol_section_of_.size() && symbol_section_of_[base] != r.symtab_section) ++base;
+        const size_t idx = base + r.symbol;
+        if (idx >= symbols_.size()) return nullptr;
+        const RpxSymbol& sym = symbols_[idx];
+        if (sym.shndx == 0 || sym.shndx >= sections_.size()) return nullptr;
+        if (sections_[sym.shndx].type != SHT_RPL_IMPORTS || sym.Type() == kSttSection) return nullptr;
+        return &sym;
+    };
+    auto unrelocated = [&](const RpxReloc& r, uint32_t size) -> std::optional<uint32_t> {
+        if (r.target_section >= sections_.size()) return std::nullopt;
+        const RpxSection& s = sections_[r.target_section];
+        const uint32_t at = r.offset & ~(size - 1);
+        if (at < s.addr || at + size > s.addr + s.data.size()) return std::nullopt;
+        return size == 4 ? load_be<uint32_t>(s.data.data() + (at - s.addr))
+                         : uint32_t(load_be<uint16_t>(s.data.data() + (r.offset - s.addr)));
+    };
+
+    struct HalfPair {
+        std::optional<uint32_t> hi, lo;
+        bool ha = false;
+    };
+    std::map<const RpxSymbol*, HalfPair> halves;
+    std::map<std::pair<const RpxSymbol*, uint32_t>, bool> seen;
+    std::vector<RpxImportAlias> out;
+    auto emit = [&](const RpxSymbol* sym, uint32_t address) {
+        if (!seen.emplace(std::make_pair(sym, address), true).second) return;
+        const RpxSection& sec = sections_[sym->shndx];
+        RpxImportAlias a;
+        a.address = address;
+        a.module = sec.data.size() > 8 ? CStrAt(sec.data, 8) : std::string();
+        if (a.module.ends_with(".rpl")) a.module.resize(a.module.size() - 4);
+        a.name = sym->name;
+        a.is_data = sec.name.starts_with(".dimport");
+        out.push_back(std::move(a));
+    };
+
+    for (const RpxReloc& r : relocs_) {
+        if (r.target_section >= sections_.size() || !(sections_[r.target_section].flags & SHF_EXECINSTR)) continue;
+        const RpxSymbol* sym = import_of(r);
+        if (!sym) continue;
+        switch (r.type) {
+        case R_PPC_REL24: {
+            const auto insn = unrelocated(r, 4);
+            if (!insn) break;
+            int32_t li = int32_t(*insn & 0x03FFFFFCu);
+            if (li & 0x02000000) li -= 0x04000000;
+            emit(sym, ((*insn & 2) ? 0u : (r.offset & ~3u)) + uint32_t(li));
+            break;
+        }
+        case R_PPC_ADDR16_HA:
+        case R_PPC_ADDR16_HI:
+            if (auto v = unrelocated(r, 2)) {
+                halves[sym].hi = *v;
+                halves[sym].ha = r.type == R_PPC_ADDR16_HA;
+            }
+            break;
+        case R_PPC_ADDR16_LO:
+            if (auto v = unrelocated(r, 2)) halves[sym].lo = *v;
+            break;
+        default:
+            break;
+        }
+    }
+    for (const auto& [sym, h] : halves) {
+        if (!h.hi || !h.lo) continue;
+        const uint32_t lo = h.ha ? uint32_t(int32_t(int16_t(*h.lo))) : *h.lo;
+        emit(sym, (*h.hi << 16) + lo);
+    }
+    return out;
 }
 
 bool RpxImage::LoadInto(const Translate& translate, const ImportResolver& resolve, LoadStats* stats) const {

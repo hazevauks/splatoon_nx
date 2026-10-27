@@ -4,6 +4,7 @@
 #include "assets/vfs.h"
 #include "assets/yaz0.h"
 #include "common/bswap.h"
+#include "runtime/rebrewu_runtime.h"
 #include "os/memory/guest_heap.h"
 
 #include <algorithm>
@@ -141,8 +142,62 @@ static void TestFrmHeap() {
     CHECK(heap.AllocatableSize(4) == 0x1000);
 }
 
+// --- Recompiled-code runtime semantics (src/runtime/rebrewu_runtime.h) -------
+static void TestRuntimeInteger() {
+    CHECK(rbrew_rlwinm(0x12345678u, 0, 24, 31) == 0x78u);          // clrlwi r, r, 24
+    CHECK(rbrew_rlwinm(0x12345678u, 8, 0, 31) == 0x34567812u);     // rotlwi 8
+    CHECK(rbrew_rlwinm(0xFFFFFFFFu, 0, 30, 1) == 0xC0000003u);     // wrapped mask
+    CHECK(rbrew_cmp_s32(0xFFFFFFFFu, 1) == 8u);                    // -1 < 1 signed
+    CHECK(rbrew_cmp_u32(0xFFFFFFFFu, 1) == 4u);                    // but > unsigned
+    CHECK(rbrew_cmp_f64(NAN, 1.0) == 1u);
+    CHECK(rbrew_divw(0x80000000u, 0xFFFFFFFFu) == 0xFFFFFFFFu);
+    CHECK(rbrew_divw(7, 0) == 0 && rbrew_divwu(7, 0) == 0);
+    CHECK(rbrew_clz32(0) == 32 && rbrew_clz32(1) == 31);
+
+    CPUState cpu{};
+    double out = 0;
+    rbrew_fctiwz(&cpu, out, -3.9, false);
+    CHECK(rbrew_fpr_low_word(out) == uint32_t(-3));
+    rbrew_fctiwz(&cpu, out, 1e20, false);
+    CHECK(rbrew_fpr_low_word(out) == 0x7FFFFFFFu);
+}
+
+static void TestRuntimePairedSingles() {
+    std::vector<uint8_t> mem(0x100, 0);
+    CPUState cpu{};
+    cpu.mem = mem.data();
+    rbrew_init_gqrs(&cpu);
+
+    // ps_add f1, f2, f3   (op 4, xo 21)
+    cpu.f[2] = 1.5; cpu.ps1[2] = 2.0;
+    cpu.f[3] = 0.25; cpu.ps1[3] = -4.0;
+    rbrew_ps_constant<(4u << 26) | (1u << 21) | (2u << 16) | (3u << 11) | (21u << 1)>(&cpu);
+    CHECK(cpu.f[1] == 1.75 && cpu.ps1[1] == -2.0);
+
+    // ps_merge10 f4, f2, f3 -> (f2.ps1, f3.ps0)
+    rbrew_ps_constant<(4u << 26) | (4u << 21) | (2u << 16) | (3u << 11) | (592u << 1)>(&cpu);
+    CHECK(cpu.f[4] == 2.0 && cpu.ps1[4] == 0.25);
+
+    // psq_l f5, 0x10(r6), w=0, GQR2 (u8, scale 0)
+    mem[0x10] = 200;
+    mem[0x11] = 7;
+    cpu.r[6] = 0;
+    rbrew_ps_constant<(56u << 26) | (5u << 21) | (6u << 16) | (2u << 12) | 0x10u>(&cpu);
+    CHECK(cpu.f[5] == 200.0 && cpu.ps1[5] == 7.0);
+
+    // psq_st f1, 0x20(r6), w=1, GQR0 (float): stores only slot 0, big-endian
+    rbrew_ps_constant<(60u << 26) | (1u << 21) | (6u << 16) | (1u << 15) | 0x20u>(&cpu);
+    CHECK(load_be<float>(mem.data() + 0x20) == 1.75f && load_be<uint32_t>(mem.data() + 0x24) == 0);
+
+    // ps_madd f7, f2, f3(c), f2(b): f7 = f2*f3 + f2 per slot (A-form: a=2, b=2, c=3)
+    rbrew_ps_constant<(4u << 26) | (7u << 21) | (2u << 16) | (2u << 11) | (3u << 6) | (29u << 1)>(&cpu);
+    CHECK(cpu.f[7] == 1.5 * 0.25 + 1.5 && cpu.ps1[7] == 2.0 * -4.0 + 2.0);
+}
+
 int main() {
     TestBswap();
+    TestRuntimeInteger();
+    TestRuntimePairedSingles();
     TestExpHeap();
     TestFrmHeap();
     TestYaz0();

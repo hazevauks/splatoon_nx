@@ -21,7 +21,7 @@ renderização em **deko3d**.
 | Shaders (harvest → R7xx→GLSL→uam→DKSH offline) | 🟡 infraestrutura pronta, falta o tradutor no PC |
 | Input (VPAD, giroscópio, toque, tela do GamePad com PiP/mapa/cursor) | ✔ compila; ajuste de eixos no hardware |
 | Áudio (AX → audren) | ⏳ |
-| Código recompilado (RebrewU, perfil AGME01 v16) | ⏳ |
+| Código recompilado (RebrewU, perfil `agme-v16` = 96 491 funções, runtime próprio) | 🟡 gera e compila; não testado no console |
 
 ## Início rápido
 
@@ -40,6 +40,8 @@ src/gfx/gx2    estruturas GX2, emissor/processador PM4, formatos
 src/gfx/deko   backend deko3d, cache de shaders
 src/input      HID → VPAD, tela do GamePad (DRC)
 src/platform   main do Switch
-tools          ferramentas de PC
+src/runtime    interface do código recompilado (CPUState, despacho, paired singles)
+profiles       perfil de funções do Gambit.rpx (agme-v16)
+tools          ferramentas de PC (wua_extract, sarc_tool, rpx_info, derive_entries.py)
 tests          testes de host
 ```
