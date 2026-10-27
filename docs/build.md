@@ -94,6 +94,6 @@ Por isso o CI compila só o runtime; o NRO completo é compilado localmente
 
 `.github/workflows/build.yml`:
 * **switch** — container oficial `devkitpro/devkita64`, gera `splatoon_nx.nro`
-  (artefato).
-* **host-linux / host-windows** — ferramentas de PC + testes (artefatos com os
-  executáveis).
+  (artefato por 7 dias; o upload não derruba o build se a cota de artefatos
+  da conta estiver cheia).
+* **host-linux / host-windows** — compila as ferramentas de PC e roda os testes.
