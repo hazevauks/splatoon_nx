@@ -290,9 +290,20 @@ void __libnx_exception_handler(ThreadExceptionDump* ctx) {
         const u64 guest_base = reinterpret_cast<u64>(os::Mem().Base());
         if (ctx->far.x >= guest_base && ctx->far.x - guest_base < (1ull << 32))
             SNX_ERROR("crash", "faulting guest address 0x%08lx", ctx->far.x - guest_base);
+        for (int i = 0; i < 32; i += 4)
+            SNX_ERROR("crash", "r%-2d %08x %08x %08x %08x", i, cpu->r[i], cpu->r[i + 1], cpu->r[i + 2], cpu->r[i + 3]);
+        SNX_ERROR("crash", "lr %08x ctr %08x cr %x%x%x%x%x%x%x%x", cpu->lr, cpu->ctr, cpu->cr[0], cpu->cr[1], cpu->cr[2],
+                  cpu->cr[3], cpu->cr[4], cpu->cr[5], cpu->cr[6], cpu->cr[7]);
         hle::LogGuestBacktrace(cpu);
     }
-    svcReturnFromException(MAKERESULT(Module_Kernel, KernelError_UnhandledUserInterrupt));
+    // Only one report: a second fault (here or on another thread) ends the
+    // process. svcReturnFromException is not permitted for this process (it
+    // raised BadSVC and re-entered this handler forever), so end it with
+    // svcBreak, which also lets Atmosphère write its crash report.
+    static std::atomic<bool> reported{false};
+    if (!reported.exchange(true)) SNX_ERROR("crash", "terminating");
+    svcBreak(BreakReason_Panic, 0, 0);
+    svcExitProcess();
 }
 }
 

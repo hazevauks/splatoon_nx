@@ -91,7 +91,11 @@ void DefaultAlloc(GuestCPU* cpu) {
 }
 void DefaultAllocEx(GuestCPU* cpu) {
     ExpHeap* h = AsExp(DefaultHeap());
-    hle::Return(cpu, h ? h->Alloc(hle::ArgU32(cpu, 0), hle::ArgS32(cpu, 1)) : 0);
+    const uint32_t addr = h ? h->Alloc(hle::ArgU32(cpu, 0), hle::ArgS32(cpu, 1)) : 0;
+    if (!addr || hle::ArgU32(cpu, 0) >= 0x10000)
+        SNX_INFO("heap", "MEMAllocFromDefaultHeapEx(0x%x, %d) -> 0x%08x (lr=0x%08x)", hle::ArgU32(cpu, 0),
+                 hle::ArgS32(cpu, 1), addr, cpu->lr);
+    hle::Return(cpu, addr);
 }
 void DefaultFree(GuestCPU* cpu) {
     const uint32_t addr = hle::ArgU32(cpu, 0);
@@ -133,13 +137,24 @@ void InitCafeHeaps(uint32_t mem2_free_start, uint32_t mem2_end, uint32_t mem1_ba
 // ===========================================================================
 // HLE exports
 // ===========================================================================
+// Bring-up tracing: heap creation, size queries and large allocations are
+// logged (they are few) so bad pointers can be traced back to their heap.
+namespace {
+constexpr uint32_t kTraceAllocSize = 0x10000;
+}
+
 SNX_HLE("coreinit", MEMGetBaseHeapHandle) {
     const uint32_t arena = hle::ArgU32(cpu, 0);
-    hle::Return(cpu, arena < 9 ? Heaps().base_heaps[arena] : 0);
+    const uint32_t handle = arena < 9 ? Heaps().base_heaps[arena] : 0;
+    SNX_INFO("heap", "MEMGetBaseHeapHandle(%u) -> 0x%08x (lr=0x%08x)", arena, handle, cpu->lr);
+    hle::Return(cpu, handle);
 }
 
 SNX_HLE("coreinit", MEMCreateExpHeapEx) {
-    hle::Return(cpu, CreateHeap(hle::ArgU32(cpu, 0), hle::ArgU32(cpu, 1), false));
+    const uint32_t h = CreateHeap(hle::ArgU32(cpu, 0), hle::ArgU32(cpu, 1), false);
+    SNX_INFO("heap", "MEMCreateExpHeapEx(0x%08x, 0x%x) -> 0x%08x (lr=0x%08x)", hle::ArgU32(cpu, 0),
+             hle::ArgU32(cpu, 1), h, cpu->lr);
+    hle::Return(cpu, h);
 }
 SNX_HLE("coreinit", MEMDestroyExpHeap) {
     const uint32_t h = hle::ArgU32(cpu, 0);
@@ -150,6 +165,9 @@ SNX_HLE("coreinit", MEMAllocFromExpHeapEx) {
     ExpHeap* h = AsExp(hle::ArgU32(cpu, 0));
     const uint32_t addr = h ? h->Alloc(hle::ArgU32(cpu, 1), hle::ArgS32(cpu, 2)) : 0;
     if (!addr) SNX_WARN("heap", "ExpHeap 0x%08x: alloc of %u bytes failed", hle::ArgU32(cpu, 0), hle::ArgU32(cpu, 1));
+    else if (hle::ArgU32(cpu, 1) >= kTraceAllocSize)
+        SNX_INFO("heap", "MEMAllocFromExpHeapEx(0x%08x, 0x%x, %d) -> 0x%08x (lr=0x%08x)", hle::ArgU32(cpu, 0),
+                 hle::ArgU32(cpu, 1), hle::ArgS32(cpu, 2), addr, cpu->lr);
     hle::Return(cpu, addr);
 }
 SNX_HLE("coreinit", MEMFreeToExpHeap) {
@@ -161,11 +179,17 @@ SNX_HLE("coreinit", MEMFreeToExpHeap) {
 }
 SNX_HLE("coreinit", MEMGetAllocatableSizeForExpHeapEx) {
     ExpHeap* h = AsExp(hle::ArgU32(cpu, 0));
-    hle::Return(cpu, h ? h->AllocatableSize(hle::ArgS32(cpu, 1)) : 0);
+    const uint32_t size = h ? h->AllocatableSize(hle::ArgS32(cpu, 1)) : 0;
+    SNX_INFO("heap", "MEMGetAllocatableSizeForExpHeapEx(0x%08x, %d) -> 0x%x (lr=0x%08x)", hle::ArgU32(cpu, 0),
+             hle::ArgS32(cpu, 1), size, cpu->lr);
+    hle::Return(cpu, size);
 }
 
 SNX_HLE("coreinit", MEMCreateFrmHeapEx) {
-    hle::Return(cpu, CreateHeap(hle::ArgU32(cpu, 0), hle::ArgU32(cpu, 1), true));
+    const uint32_t h = CreateHeap(hle::ArgU32(cpu, 0), hle::ArgU32(cpu, 1), true);
+    SNX_INFO("heap", "MEMCreateFrmHeapEx(0x%08x, 0x%x) -> 0x%08x (lr=0x%08x)", hle::ArgU32(cpu, 0),
+             hle::ArgU32(cpu, 1), h, cpu->lr);
+    hle::Return(cpu, h);
 }
 SNX_HLE("coreinit", MEMDestroyFrmHeap) {
     const uint32_t h = hle::ArgU32(cpu, 0);
@@ -174,14 +198,21 @@ SNX_HLE("coreinit", MEMDestroyFrmHeap) {
 }
 SNX_HLE("coreinit", MEMAllocFromFrmHeapEx) {
     FrmHeap* h = AsFrm(hle::ArgU32(cpu, 0));
-    hle::Return(cpu, h ? h->Alloc(hle::ArgU32(cpu, 1), hle::ArgS32(cpu, 2)) : 0);
+    const uint32_t addr = h ? h->Alloc(hle::ArgU32(cpu, 1), hle::ArgS32(cpu, 2)) : 0;
+    if (!addr || hle::ArgU32(cpu, 1) >= kTraceAllocSize)
+        SNX_INFO("heap", "MEMAllocFromFrmHeapEx(0x%08x, 0x%x, %d) -> 0x%08x (lr=0x%08x)", hle::ArgU32(cpu, 0),
+                 hle::ArgU32(cpu, 1), hle::ArgS32(cpu, 2), addr, cpu->lr);
+    hle::Return(cpu, addr);
 }
 SNX_HLE("coreinit", MEMFreeToFrmHeap) {
     if (FrmHeap* h = AsFrm(hle::ArgU32(cpu, 0))) h->Free(hle::ArgU32(cpu, 1));
 }
 SNX_HLE("coreinit", MEMGetAllocatableSizeForFrmHeapEx) {
     FrmHeap* h = AsFrm(hle::ArgU32(cpu, 0));
-    hle::Return(cpu, h ? h->AllocatableSize(hle::ArgS32(cpu, 1)) : 0);
+    const uint32_t size = h ? h->AllocatableSize(hle::ArgS32(cpu, 1)) : 0;
+    SNX_INFO("heap", "MEMGetAllocatableSizeForFrmHeapEx(0x%08x, %d) -> 0x%x (lr=0x%08x)", hle::ArgU32(cpu, 0),
+             hle::ArgS32(cpu, 1), size, cpu->lr);
+    hle::Return(cpu, size);
 }
 
 // Overlay arena (extra MEM2 borrowed from the system) — not available.
