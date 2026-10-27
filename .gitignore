@@ -20,6 +20,7 @@
 /harvest/
 /gen-work/
 /SD_CARD/
+/logs-switch/
 shadercache*.bin
 
 # Build output
