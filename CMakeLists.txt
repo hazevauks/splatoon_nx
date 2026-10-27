@@ -156,12 +156,26 @@ if(SPLATNX_SWITCH)
         TARGETS splatnx_fallback_vsh splatnx_fallback_fsh)
 
     # --- NRO packaging -------------------------------------------------------
+    if(SPLATNX_GENERATED_DIR)
+        set(SPLATNX_TITLE "Splatoon")
+    else()
+        set(SPLATNX_TITLE "Splatoon (bootstrap)")   # tells the two apart in hbmenu
+    endif()
     nx_generate_nacp(splatoon_nx.nacp
-        NAME "Splatoon NX"
-        AUTHOR "splatoon_nx contributors"
+        NAME "${SPLATNX_TITLE}"
+        AUTHOR "hazevauks"
         VERSION "${PROJECT_VERSION}")
+    # hbmenu icon: 256x256 JPEG. res/icon.jpg is game artwork and therefore
+    # git-ignored; without it the NRO gets the libnx default icon (CI).
+    set(SPLATNX_ICON "${CMAKE_SOURCE_DIR}/res/icon.jpg" CACHE FILEPATH "hbmenu icon (256x256 JPEG)")
+    if(EXISTS "${SPLATNX_ICON}")
+        set(SPLATNX_ICON_ARGS ICON "${SPLATNX_ICON}")
+    else()
+        set(SPLATNX_ICON_ARGS)
+    endif()
     nx_create_nro(splatoon_nx
         NACP splatoon_nx.nacp
+        ${SPLATNX_ICON_ARGS}
         ROMFS splatnx_romfs)
 
     # --- SD card staging -----------------------------------------------------

@@ -21,6 +21,8 @@
 /gen-work/
 /SD_CARD/
 /logs-switch/
+# hbmenu icon (game artwork): local only
+/res/icon.jpg
 shadercache*.bin
 
 # Build output

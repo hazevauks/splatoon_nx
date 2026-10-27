@@ -3,12 +3,16 @@
 
 #include "common/log.h"
 #include "loader/rpx.h"
+#include "os/coreinit/os_thread.h"
+#include "os/coreinit/os_types.h"
 
+#include <atomic>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace splatnx::hle {
 
@@ -39,6 +43,30 @@ Registry& R() {
 }
 
 thread_local const char* tls_import_name = nullptr;
+
+// Last HLE call of every host thread, read by the watchdog from another
+// thread (hence atomics). Records are leaked: one per thread ever created.
+struct CallTrace {
+    std::atomic<const char*> import{nullptr};
+    std::atomic<uint32_t> lr{0};
+    std::atomic<uint32_t> guest_thread{0};
+    std::atomic<bool> inside{false};
+    std::atomic<uint64_t> calls{0};
+    uint64_t calls_at_last_report = 0;   // watchdog thread only
+};
+std::mutex g_trace_mutex;
+std::vector<CallTrace*> g_traces;
+std::atomic<uint64_t> g_total_calls{0};
+
+CallTrace& Trace() {
+    thread_local CallTrace* t = [] {
+        auto* p = new CallTrace;
+        std::lock_guard lock(g_trace_mutex);
+        g_traces.push_back(p);
+        return p;
+    }();
+    return *t;
+}
 
 void UnimplementedStub(GuestCPU* cpu) {
     const char* name = tls_import_name ? tls_import_name : "<unknown import>";
@@ -175,10 +203,40 @@ void CallGuest(GuestCPU* cpu, uint32_t addr) {
             auto it = r.stub_names.find(addr);
             tls_import_name = it == r.stub_names.end() ? nullptr : it->second.c_str();
         }
+        CallTrace& t = Trace();
+        t.import.store(tls_import_name, std::memory_order_relaxed);
+        t.lr.store(cpu->lr, std::memory_order_relaxed);
+        t.guest_thread.store(os::CurrentThreadGuestAddr(), std::memory_order_relaxed);
+        t.calls.fetch_add(1, std::memory_order_relaxed);
+        t.inside.store(true, std::memory_order_relaxed);
+        g_total_calls.fetch_add(1, std::memory_order_relaxed);
         fn(cpu);
+        t.inside.store(false, std::memory_order_relaxed);
         return;
     }
     splatnx_guest_call(cpu, addr);
+}
+
+uint64_t TotalCalls() { return g_total_calls.load(std::memory_order_relaxed); }
+
+void LogCallTraces() {
+    std::lock_guard lock(g_trace_mutex);
+    for (CallTrace* t : g_traces) {
+        const uint64_t calls = t->calls.load(std::memory_order_relaxed);
+        if (!calls) continue;
+        const uint32_t thread = t->guest_thread.load(std::memory_order_relaxed);
+        const char* name = "";
+        if (thread && os::Mem().IsCommitted(thread, sizeof(os::cafe::OSThread))) {
+            const uint32_t name_ptr = os::Mem().Ptr<os::cafe::OSThread>(thread)->name;
+            if (name_ptr && os::Mem().IsCommitted(name_ptr, 1)) name = os::Mem().Ptr<const char>(name_ptr);
+        }
+        const char* import = t->import.load(std::memory_order_relaxed);
+        SNX_INFO("watchdog", "  thread 0x%08x %-24.24s %s %s (lr=0x%08x) +%llu calls", thread, name,
+                 t->inside.load(std::memory_order_relaxed) ? "IN  " : "last", import ? import : "?",
+                 t->lr.load(std::memory_order_relaxed),
+                 static_cast<unsigned long long>(calls - t->calls_at_last_report));
+        t->calls_at_last_report = calls;
+    }
 }
 
 void LogGuestBacktrace(const GuestCPU* cpu) {

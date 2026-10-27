@@ -30,6 +30,7 @@
 #include <switch.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -190,10 +191,56 @@ void RegisterGameCode() {
 
 /// Runs on whatever thread calls GX2SwapScanBuffers: sample input once per
 /// presented frame so VPADRead sees frame-consistent data.
+std::atomic<uint32_t> g_frames{0};
+
 void OnPresent() {
+    g_frames.fetch_add(1, std::memory_order_relaxed);
     g_app->input.Update();
     g_app->screen.Update(g_app->input);
     input::PublishSample(g_app->input.Sample());
+}
+
+// --- Watchdog -------------------------------------------------------------------
+// Every 5 s: one line with presented frames and HLE calls. When no frame was
+// presented in the interval (stall, deadlock, or still loading), also one line
+// per thread with its last HLE call — "IN" marks the call it is blocked in.
+// Bring-up diagnostics: a silent log otherwise cannot tell a hang from a crash.
+constexpr int kWatchdogPeriodS = 5;
+constexpr int kWatchdogMaxStallReports = 12;   // keep a long hang from flooding the log
+std::atomic<bool> g_watchdog_stop{false};
+::Thread g_watchdog{};
+
+void WatchdogMain(void*) {
+    uint32_t last_frames = 0;
+    uint64_t last_calls = 0;
+    int seconds = 0, stall_reports = 0;
+    while (!g_watchdog_stop.load()) {
+        for (int i = 0; i < kWatchdogPeriodS * 10 && !g_watchdog_stop.load(); ++i) svcSleepThread(100'000'000);
+        if (g_watchdog_stop.load()) break;
+        seconds += kWatchdogPeriodS;
+        const uint32_t frames = g_frames.load(std::memory_order_relaxed);
+        const uint64_t calls = hle::TotalCalls();
+        SNX_INFO("watchdog", "t=%ds frames=%u (+%u) hle_calls=+%llu", seconds, frames, frames - last_frames,
+                 static_cast<unsigned long long>(calls - last_calls));
+        if (frames == last_frames && stall_reports < kWatchdogMaxStallReports) {
+            ++stall_reports;
+            hle::LogCallTraces();
+        }
+        last_frames = frames;
+        last_calls = calls;
+    }
+}
+
+[[maybe_unused]] void StartWatchdog() {
+    // Priority 0x20: above every guest thread, so a spinning game still lets it run.
+    if (R_SUCCEEDED(threadCreate(&g_watchdog, WatchdogMain, nullptr, nullptr, 0x8000, 0x20, -2)))
+        threadStart(&g_watchdog);
+}
+
+[[maybe_unused]] void StopWatchdog() {
+    g_watchdog_stop = true;
+    threadWaitForExit(&g_watchdog);
+    threadClose(&g_watchdog);
 }
 
 /// Test screen without game code: proves presentation, input, gyro, touch
@@ -218,6 +265,36 @@ void OnPresent() {
 }
 
 } // namespace
+
+// --- Crash handler ----------------------------------------------------------------
+// libnx calls this on the faulting thread (with its own stack) for data/
+// instruction aborts. Logs the host PC as an offset into splatoon_nx.elf
+// (resolve with `aarch64-none-elf-addr2line -fCe splatoon_nx.elf 0x<offset>`;
+// recompiled code shows up as Gambit_fn_<guest address>) and the guest
+// backtrace, then hands the crash to the system (Atmosphère crash report).
+extern "C" {
+alignas(16) u8 __nx_exception_stack[0x10000];
+u64 __nx_exception_stack_size = sizeof(__nx_exception_stack);
+
+void __libnx_exception_handler(ThreadExceptionDump* ctx) {
+    log::EnterEmergencyMode();
+    MemoryInfo info{};
+    u32 page = 0;
+    svcQueryMemory(&info, &page, reinterpret_cast<u64>(&OnPresent));
+    const u64 base = info.addr;   // the text segment starts at the module base
+    auto off = [&](u64 a) { return a >= base ? a - base : 0; };
+    SNX_ERROR("crash", "host exception 0x%x pc=0x%lx (elf+0x%lx) lr=0x%lx (elf+0x%lx) far=0x%lx sp=0x%lx",
+              ctx->error_desc, ctx->pc.x, off(ctx->pc.x), ctx->lr.x, off(ctx->lr.x), ctx->far.x, ctx->sp.x);
+    if (const GuestCPU* cpu = os::CurrentCPU()) {
+        // Guest addresses are host - guest window base.
+        const u64 guest_base = reinterpret_cast<u64>(os::Mem().Base());
+        if (ctx->far.x >= guest_base && ctx->far.x - guest_base < (1ull << 32))
+            SNX_ERROR("crash", "faulting guest address 0x%08lx", ctx->far.x - guest_base);
+        hle::LogGuestBacktrace(cpu);
+    }
+    svcReturnFromException(MAKERESULT(Module_Kernel, KernelError_UnhandledUserInterrupt));
+}
+}
 
 int main(int argc, char** argv) {
     (void)argc;
@@ -254,9 +331,11 @@ int main(int argc, char** argv) {
     const uint32_t name = os::Mem().RuntimeAlloc(16, 4);
     std::strcpy(os::Mem().Ptr<char>(name), "Gambit.rpx");
     os::Mem().Write<uint32_t>(argv_guest, name);
+    StartWatchdog();
     const int rc = os::RunMainThread(app->rpx->Entry(), std::max<uint32_t>(app->rpx->FileInfo().stack_size, 0x40000),
                                      1, argv_guest);
     SNX_INFO("boot", "guest main returned %d", rc);
+    StopWatchdog();
 #else
     RunBootstrapLoop(*app);
 #endif

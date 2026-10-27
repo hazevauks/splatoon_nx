@@ -67,6 +67,12 @@ uint32_t ExportAddress(std::string_view module, std::string_view symbol, bool is
 /// guest memory, so this works for crashes inside game code as well.
 void LogGuestBacktrace(const GuestCPU* cpu);
 
+/// Watchdog support: number of HLE calls so far, and one log line per host
+/// thread with its guest thread, its last HLE call ("IN" = still inside it,
+/// i.e. blocked there) and the calls made since the previous report.
+[[nodiscard]] uint64_t TotalCalls();
+void LogCallTraces();
+
 // --- Argument helpers ------------------------------------------------------
 inline uint32_t ArgU32(const GuestCPU* c, int i) { return c->r[3 + i]; }
 inline int32_t ArgS32(const GuestCPU* c, int i) { return int32_t(c->r[3 + i]); }

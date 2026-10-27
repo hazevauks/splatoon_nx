@@ -70,6 +70,11 @@ espelha o cartão SD (ignorada pelo git). Desativar com
 | `build-nx-game` (com código do jogo) | `splatoon_nx.nro` |
 | `build-nx` (bootstrap, tela de teste) | `splatoon_nx_bootstrap.nro` |
 
+No hbmenu aparecem como *Splatoon* e *Splatoon (bootstrap)*, autor
+*hazevauks*. O ícone vem de `res/icon.jpg` (JPEG 256×256), que é arte do jogo
+e por isso fica fora do git; sem ele (ex.: no CI) o NRO usa o ícone padrão do
+libnx.
+
 O jogo é copiado uma única vez, à mão (o `.wua` é lido direto do SD, sem
 extrair):
 

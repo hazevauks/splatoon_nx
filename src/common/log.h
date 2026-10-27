@@ -13,6 +13,8 @@ enum class Level { Trace, Debug, Info, Warn, Error };
 
 void SetSink(std::FILE* file);
 void SetMinLevel(Level level);
+/// Crash handler: stop taking the log mutex from now on.
+void EnterEmergencyMode();
 void Write(Level level, const char* tag, const char* fmt, ...) __attribute__((format(printf, 3, 4)));
 
 } // namespace splatnx::log
