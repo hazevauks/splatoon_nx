@@ -143,7 +143,8 @@ bool SetupGuest(App& app) {
     // RPL_FILEINFO.textSize: .text plus the import trampolines and data-import
     // slots the recompiled code addresses (0x02D0xxxx in Gambit.rpx).
     const bool ok = mem.Commit(mm::kCode, app.rpx->TextAreaEnd() - mm::kCode.base) && mem.Commit(mm::kMem2, mm::kMem2.size) &&
-                    mem.Commit(mm::kRuntime, mm::kRuntime.size) && mem.Commit(mm::kLoader, mm::kLoader.size) &&
+                    mem.Commit(mm::kRuntime, mm::kRuntime.size) && mem.Commit(mm::kOverlay, mm::kOverlay.size) &&
+                    mem.Commit(mm::kLoader, mm::kLoader.size) &&
                     mem.Commit(mm::kFgBucket, mm::kFgBucket.size) && mem.Commit(mm::kMem1, mm::kMem1.size) &&
                     mem.Commit(mm::kShared, mm::kShared.size);
     if (!ok) return false;

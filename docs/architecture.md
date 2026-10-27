@@ -39,12 +39,13 @@ imediata — um bounds check gratuito.
 | CODE        | `0x02000000`   | .text   | `.text` do RPX (legível p/ jump tables) |
 | MEM2        | `0x10000000`   | 1 GiB   | `.rodata/.data/.bss` + heap padrão (`cos.xml max_size = 0x40000000`) |
 | RUNTIME     | `0x60000000`   | 64 MiB  | objetos do runtime visíveis ao guest (OSThread do main, imports de dados, thunks) |
+| OVERLAY     | `0xA0000000`   | 448 MiB | overlay arena (`OSEnableOverlayArena`); o Splatoon cria um heap sead fixo aqui |
 | LOADER      | `0xC0000000`   | 1 MiB   | stubs `.fimport_*/.dimport_*` (em `0xC00066C0..` no Gambit.rpx) |
 | FG BUCKET   | `0xE0000000`   | 64 MiB  | foreground bucket |
 | MEM1        | `0xF4000000`   | 32 MiB  | EDRAM do Wii U (aqui RAM comum) |
 | SHARED      | `0xF8000000`   | 32 MiB  | fontes do sistema (`OSGetSharedData`) |
 
-Total ≈ 1,2 GiB + pools do deko3d (~300 MiB) → **exige modo title-takeover**
+Total ≈ 1,6 GiB + pools do deko3d (~300 MiB) → **exige modo title-takeover**
 (segurar R ao abrir um jogo e iniciar o hbmenu). Em modo applet há só ~440 MiB.
 
 Heaps (`MEMCreateExpHeapEx`, `MEMCreateFrmHeapEx`, base heaps, e os ponteiros
@@ -180,7 +181,7 @@ de 3 ms (o AX do Wii U gera frames de 48 kHz a cada 3 ms) e latência alvo de
 | Endianness | swap em todo acesso | `REV` é 1 ciclo; evitar swaps redundantes em buffers GPU (cache) |
 | Despacho | `rbrew_dispatch` (20k sites de chamada indireta) faz hash O(1); imports caem no registro HLE com `shared_mutex` | congelar o registro HLE após o boot (sem lock) ou pré-resolver trampolins numa tabela densa |
 | GPU | shaders só offline | harvest + cache; tradução no PC |
-| Memória | 1,2 GiB guest + GPU | title-takeover obrigatório; MEM2 configurável |
+| Memória | 1,6 GiB guest (com overlay arena) + GPU | title-takeover obrigatório; MEM2 configurável |
 | Tiling | texturas Latte em macro-tiling 2D | detile no load (CPU) uma vez; depois cache |
 
 Leituras recomendadas para otimização: ver `docs/references.md`.

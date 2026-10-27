@@ -16,7 +16,9 @@
 #include "os/hle/hle.h"
 #include "os/memory/guest_heap.h"
 #include "os/memory/guest_memory.h"
+#include "os/memory/memory_map.h"
 
+#include <atomic>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -215,9 +217,24 @@ SNX_HLE("coreinit", MEMGetAllocatableSizeForFrmHeapEx) {
     hle::Return(cpu, size);
 }
 
-// Overlay arena (extra MEM2 borrowed from the system) — not available.
-SNX_HLE("coreinit", OSEnableOverlayArena) { hle::Return(cpu, 0); }
-SNX_HLE("coreinit", OSIsEnabledOverlayArena) { hle::Return(cpu, 0); }
+// Overlay arena: extra memory borrowed from the system, always backed here
+// (memmap::kOverlay) because Splatoon uses 0xA0000000 whether or not it
+// was enabled.
+// void OSEnableOverlayArena(uint32 unknown, void** outStart, uint32* outSize)
+namespace {
+std::atomic<bool> g_overlay_enabled{false};
+}
+SNX_HLE("coreinit", OSEnableOverlayArena) {
+    g_overlay_enabled = true;
+    if (hle::ArgU32(cpu, 1)) Mem().Write<uint32_t>(hle::ArgU32(cpu, 1), memmap::kOverlay.base);
+    if (hle::ArgU32(cpu, 2)) Mem().Write<uint32_t>(hle::ArgU32(cpu, 2), memmap::kOverlay.size);
+    SNX_INFO("heap", "overlay arena enabled: 0x%08x (%u MiB)", memmap::kOverlay.base, memmap::kOverlay.size >> 20);
+}
+SNX_HLE("coreinit", OSIsEnabledOverlayArena) { hle::Return(cpu, g_overlay_enabled ? 1 : 0); }
+SNX_HLE("coreinit", OSGetOverlayArenaRange) {
+    if (hle::ArgU32(cpu, 0)) Mem().Write<uint32_t>(hle::ArgU32(cpu, 0), memmap::kOverlay.base);
+    if (hle::ArgU32(cpu, 1)) Mem().Write<uint32_t>(hle::ArgU32(cpu, 1), memmap::kOverlay.size);
+}
 
 // --- Cache maintenance: coherent on the host --------------------------------
 SNX_HLE("coreinit", DCFlushRange) {}
