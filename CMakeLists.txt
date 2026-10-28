@@ -110,6 +110,8 @@ if(SPLATNX_SWITCH)
         src/input/input_mapper.cpp
         src/input/gamepad_screen.cpp
         src/input/vpad_hle.cpp
+        # Audio (AX)
+        src/audio/ax_hle.cpp
         # Entry point
         src/platform/switch/main.cpp)
 

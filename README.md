@@ -20,7 +20,7 @@ renderização em **deko3d**.
 | GX2 → PM4 → deko3d (alvos, clears, estados, draws, scan buffers, compositor) | 🟡 bring-up (sem texturas ainda) |
 | Shaders (harvest → R7xx→GLSL→uam→DKSH offline) | 🟡 infraestrutura pronta, falta o tradutor no PC |
 | Input (VPAD, giroscópio, toque, tela do GamePad com PiP/mapa/cursor) | ✔ compila; ajuste de eixos no hardware |
-| Áudio (AX → audren) | ⏳ |
+| Áudio (AX → audren) | 🟡 AX silencioso: relógio de frames de 3 ms e vozes; mixer pendente |
 | Código recompilado (RebrewU, perfil `agme-v16` = 96 491 funções, runtime próprio) | 🟡 gera e compila; não testado no console |
 
 ## Início rápido

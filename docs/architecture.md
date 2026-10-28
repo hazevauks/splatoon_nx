@@ -143,7 +143,11 @@ desenhado em magenta com os shaders de fallback da RomFS, compilados pelo
 
 ## 5. Áudio
 
-Ainda não implementado. `snd_core` (AX) importa 61 funções. Plano: AX voice
+Parcial: `src/audio/ax_hle.cpp` implementa um AX *silencioso* — o relógio de
+frames (callbacks `AXRegisterAppFrameCallback` a cada 3 ms numa pilha guest
+própria, das quais o driver do `nw::snd` depende para consumir seus comandos)
+e um pool de 96 vozes; os parâmetros de voz são aceitos e ignorados.
+`snd_core` (AX) importa 61 funções. Plano: AX voice
 mixer no host → `audren` (audio_renderer) do libnx, com uma thread de frame AX
 de 3 ms (o AX do Wii U gera frames de 48 kHz a cada 3 ms) e latência alvo de
 ~80 ms como no SwitchWakerHD. Formatos: `.bfstm` (streams), `.bars`/`.bfsar`.
