@@ -247,7 +247,6 @@ private:
     DkMemBlock dump_mem_ = nullptr;
     std::string dump_dir_;
     void NoteDumpTarget(Surface* s);
-    void DumpImage(const DkImage& image, DkImageFormat format, uint32_t w, uint32_t h, const char* name);
     void DumpFrameBoundary();
     [[nodiscard]] bool Describing() const { return debug_sync_ || dump_active_; }
 };
