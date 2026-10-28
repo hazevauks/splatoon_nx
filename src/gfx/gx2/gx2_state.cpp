@@ -212,9 +212,15 @@ void Processor::ExecType3(uint8_t opcode, std::span<const uint32_t> body, int de
     switch (opcode) {
     case kContextControl:
         if (!body.empty()) context_control_ = W(body, 0);
+        if (g_trace_pm4.load(std::memory_order_relaxed))
+            SNX_INFO("dump", "context control %08x", context_control_);
         break;
     case kLoadConfigReg: LoadRange(kConfigBase, body); break;
-    case kLoadContextReg: LoadRange(kContextBase, body); break;
+    case kLoadContextReg:
+        if (g_trace_pm4.load(std::memory_order_relaxed) && !body.empty())
+            SNX_INFO("dump", "context state load (context area %08x)", W(body, 0));
+        LoadRange(kContextBase, body);
+        break;
     case kLoadAluConst: LoadRange(kAluConstBase, body); break;
     case kLoadBoolConst: LoadRange(kBoolConstBase, body); break;
     case kLoadLoopConst: LoadRange(kLoopConstBase, body); break;

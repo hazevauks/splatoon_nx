@@ -72,24 +72,30 @@ void DkRenderer::NoteDumpTarget(Surface* s) {
 void DkRenderer::DumpFrameBoundary() {
     if (dump_active_) {
         dump_active_ = false;
+        gx2::g_trace_pm4 = false;
         SNX_INFO("dump", "frame %u captured: %zu colour targets", stats_.frames, dump_surfaces_.size());
-        // Blit every image (2D engine, converting to RGBA8) into its own region
-        // of a linear read-back block, submit once, then write the files.
-        constexpr uint32_t kReadbackSize = 64u << 20;
+        // Per image: 2D-engine blit into a plain block-linear RGBA8 image (the
+        // same kind of copy as the scan-buffer one every frame), copy-engine
+        // copy of that into a linear buffer, each step submitted and checked:
+        // a failing step is named in the log and the capture stops there.
         if (!dump_mem_) {
             DkMemBlockMaker maker;
-            dkMemBlockMakerDefaults(&maker, device_, kReadbackSize);
+            dkMemBlockMakerDefaults(&maker, device_, 32u << 20);   // 16 MiB staging image + 16 MiB linear buffer
             maker.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
             dump_mem_ = dkMemBlockCreate(&maker);
         }
-        struct Pending {
-            std::string name;
-            uint32_t w, h, stride, offset;
+        constexpr uint32_t kBufferOffset = 16u << 20;
+        mkdir(dump_dir_.c_str(), 0777);
+        auto step_failed = [&](const char* what, const char* name) {
+            Flush();
+            if (!dkQueueIsInErrorState(queue_)) return false;
+            SNX_ERROR("dump", "%s of %s put the GPU queue in error: capture stopped", what, name);
+            gpu_failed_ = true;
+            return true;
         };
-        std::vector<Pending> pending;
-        uint32_t used = 0;
-        auto queue = [&](const DkImage& image, DkImageFormat format, uint32_t w, uint32_t h, const char* name) {
-            if (!dump_mem_ || !Blittable(format)) {
+        auto dump = [&](const DkImage& image, DkImageFormat format, uint32_t w, uint32_t h, const char* name) {
+            if (!dump_mem_ || gpu_failed_) return;
+            if (!Blittable(format)) {
                 SNX_INFO("dump", "%s: format %d not dumped", name, int(format));
                 return;
             }
@@ -97,60 +103,52 @@ void DkRenderer::DumpFrameBoundary() {
             h = std::min(h, kDumpMax);
             DkImageLayoutMaker lm;
             dkImageLayoutMakerDefaults(&lm, device_);
-            lm.flags = DkImageFlags_PitchLinear | DkImageFlags_Usage2DEngine;
+            lm.flags = DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine;
             lm.format = DkImageFormat_RGBA8_Unorm;
             lm.dimensions[0] = w;
             lm.dimensions[1] = h;
-            lm.pitchStride = (w * 4 + 31) & ~31u;
             DkImageLayout layout;
             dkImageLayoutInitialize(&layout, &lm);
-            const uint32_t align = std::max<uint32_t>(dkImageLayoutGetAlignment(&layout), 0x1000);
-            const uint32_t offset = (used + align - 1) & ~(align - 1);
-            const uint32_t size = uint32_t(dkImageLayoutGetSize(&layout));
-            if (offset + size > kReadbackSize) return;
-            used = offset + size;
-            DkImage linear;
-            dkImageInitialize(&linear, &layout, dump_mem_, offset);
+            if (dkImageLayoutGetSize(&layout) > kBufferOffset) return;
+            DkImage staging;
+            dkImageInitialize(&staging, &layout, dump_mem_, 0);
             DkImageView src, dst;
             dkImageViewDefaults(&src, &image);
-            dkImageViewDefaults(&dst, &linear);
+            dkImageViewDefaults(&dst, &staging);
             const DkImageRect rect{0, 0, 0, w, h, 1};
+            dkCmdBufBarrier(cmdbuf_, DkBarrier_Full, DkInvalidateFlags_Image);
             dkCmdBufBlitImage(cmdbuf_, &src, &rect, &dst, &rect, 0, 0);
-            pending.push_back({name, w, h, lm.pitchStride, offset});
+            if (step_failed("blit", name)) return;
+            const DkCopyBuf out{dkMemBlockGetGpuAddr(dump_mem_) + kBufferOffset, 0, 0};
+            dkCmdBufCopyImageToBuffer(cmdbuf_, &dst, &rect, &out, 0);
+            if (step_failed("read-back copy", name)) return;
+            const std::string path = dump_dir_ + "/" + name + ".tga";
+            const auto* pixels = static_cast<const uint8_t*>(dkMemBlockGetCpuAddr(dump_mem_)) + kBufferOffset;
+            if (WriteTga(path, pixels, w, h, w * 4)) SNX_INFO("dump", "wrote %s (%ux%u)", path.c_str(), w, h);
         };
 
+        const uint64_t t0 = armGetSystemTick();
         char name[96];
+        // Safest first: the scan images (RGBA8), then the targets.
+        std::snprintf(name, sizeof(name), "f%u_scan_tv", stats_.frames);
+        dump(tv_image_, DkImageFormat_RGBA8_Unorm, kTvWidth, kTvHeight, name);
+        std::snprintf(name, sizeof(name), "f%u_scan_drc", stats_.frames);
+        dump(drc_image_, DkImageFormat_RGBA8_Unorm, kDrcWidth, kDrcHeight, name);
         uint32_t n = 0;
-        dkCmdBufBarrier(cmdbuf_, DkBarrier_Full, DkInvalidateFlags_Image);
         for (const auto& [key, surf] : surfaces_) {
             Surface* s = surf.get();
             if (std::find(dump_surfaces_.begin(), dump_surfaces_.end(), s) == dump_surfaces_.end()) continue;
             if (n++ >= kMaxDumpedTargets) break;
             std::snprintf(name, sizeof(name), "f%u_rt_%08x_%ux%u_fmt%d", stats_.frames, std::get<0>(key), s->width,
                           s->height, int(s->format));
-            queue(s->image, s->format, s->width, s->height, name);
+            dump(s->image, s->format, s->width, s->height, name);
         }
-        std::snprintf(name, sizeof(name), "f%u_scan_tv", stats_.frames);
-        queue(tv_image_, DkImageFormat_RGBA8_Unorm, kTvWidth, kTvHeight, name);
-        std::snprintf(name, sizeof(name), "f%u_scan_drc", stats_.frames);
-        queue(drc_image_, DkImageFormat_RGBA8_Unorm, kDrcWidth, kDrcHeight, name);
-
-        const uint64_t t0 = armGetSystemTick();
-        Flush();   // one submit + wait for all the blits
-        const uint64_t t1 = armGetSystemTick();
-        SNX_INFO("dump", "%zu images read back in %.1f ms, queue %s", pending.size(),
-                 double(armTicksToNs(t1 - t0)) / 1e6, dkQueueIsInErrorState(queue_) ? "IN ERROR STATE" : "ok");
-        mkdir(dump_dir_.c_str(), 0777);
-        const auto* base = static_cast<const uint8_t*>(dkMemBlockGetCpuAddr(dump_mem_));
-        for (const Pending& p : pending) {
-            const std::string path = dump_dir_ + "/" + p.name + ".tga";
-            if (WriteTga(path, base + p.offset, p.w, p.h, p.stride)) SNX_INFO("dump", "wrote %s (%ux%u)", path.c_str(), p.w, p.h);
-        }
-        SNX_INFO("dump", "files written in %.1f ms", double(armTicksToNs(armGetSystemTick() - t1)) / 1e6);
+        SNX_INFO("dump", "capture done in %.1f ms", double(armTicksToNs(armGetSystemTick() - t0)) / 1e6);
         dump_surfaces_.clear();
     }
     if (dump_requested_.exchange(false)) {
         dump_active_ = true;
+        gx2::g_trace_pm4 = true;
         dump_surfaces_.clear();
         SNX_INFO("dump", "capturing frame %u", stats_.frames + 1);
     }

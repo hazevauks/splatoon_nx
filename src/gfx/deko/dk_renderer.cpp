@@ -458,8 +458,9 @@ void DkRenderer::SwapScanBuffers() {
     if (stats_.frames % 300 == 0 && stats_.draws) {
         size_t hits = 0;
         for (const auto& [key, found] : seen_shaders_) hits += found;
-        SNX_INFO("shader", "frame %u: %zu/%zu distinct shaders in cache; draws %u resolved, %u issued, %u VS / %u PS misses, %u flushes",
-                 stats_.frames, hits, seen_shaders_.size(), stats_.draws_resolved, stats_.draws_issued, stats_.vs_misses,
+        SNX_INFO("shader", "frame %u: %zu/%zu distinct shaders in cache; draws %u received, %u dropped, %u resolved, %u issued, %u VS / %u PS misses, %u flushes",
+                 stats_.frames, hits, seen_shaders_.size(), stats_.draws, stats_.draws_skipped, stats_.draws_resolved,
+                 stats_.draws_issued, stats_.vs_misses,
                  stats_.ps_misses, stats_.flushes);
         SNX_INFO("gfx", "textures: %u cached (%u MiB), %u uploads, %u render target reads, %u placeholders",
                  stats_.textures, stats_.texture_mib, stats_.texture_uploads, stats_.rt_textures,
@@ -830,6 +831,12 @@ void DkRenderer::Draw(const GpuState& st, const DrawCall& d, const FetchLayout* 
     const latte::BaseHashes ids = latte::ComputeBaseHashes(regs, mem.Base());
     if (!ids.ok) {
         ++stats_.draws_skipped;
+        if (dump_active_)
+            SNX_INFO("dump", "dropped draw (shader program missing): VS %08x+%u PS %08x+%u FS %08x+%u prim %u count %u",
+                     regs[pm4::reg::SQ_PGM_START_VS] << 8, regs[pm4::reg::SQ_PGM_START_VS + 1] << 3,
+                     regs[pm4::reg::SQ_PGM_START_PS] << 8, regs[pm4::reg::SQ_PGM_START_PS + 1] << 3,
+                     regs[pm4::reg::SQ_PGM_START_FS] << 8, regs[pm4::reg::SQ_PGM_START_FS + 1] << 3, uint32_t(d.mode),
+                     d.count);
         return;
     }
     FlushIfLow();
@@ -863,6 +870,7 @@ void DkRenderer::Draw(const GpuState& st, const DrawCall& d, const FetchLayout* 
     const DkPrimitive prim = TranslatePrimitive(uint32_t(d.mode), emulate);
     if (emulate) {   // GX2 Rects: Cemu expands them with a geometry shader; TODO
         ++stats_.draws_skipped;
+        if (dump_active_) SNX_INFO("dump", "dropped draw (prim %u not supported) count %u", uint32_t(d.mode), d.count);
         return;
     }
 

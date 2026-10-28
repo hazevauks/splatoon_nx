@@ -14,12 +14,17 @@
 #include "gfx/gx2/pm4.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <span>
 #include <unordered_map>
 #include <vector>
 
 namespace splatnx::gx2 {
+
+/// Set by the renderer while it captures a frame: the processor then logs
+/// context state switches (CONTEXT_CONTROL, IT_LOAD_*).
+inline std::atomic<bool> g_trace_pm4{false};
 
 /// Vertex attribute streams recorded by GX2InitFetchShaderEx, keyed by the
 /// fetch shader program address. Saves parsing the R7xx VTX clause the GX2
