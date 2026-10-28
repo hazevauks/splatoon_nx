@@ -122,14 +122,22 @@ casar com as convenções GL do GX2 sem reescrever viewports.
 
 ### Shaders
 
-deko3d só aceita DKSH (binário Maxwell). Pipeline **offline**:
+deko3d só aceita DKSH (binário Maxwell). Pipeline **offline** (no PC,
+`docs/build.md` → "Shaders"):
 
-1. **Harvest (console):** todo programa R7xx sem tradução é anexado a
-   `sdmc:/switch/splatoon_nx/shader_harvest.bin` (chave FNV-1a 64 do
-   bytecode + estágio).
-2. **Tradução (PC):** R7xx → GLSL com o `LatteDecompiler` do Cemu (MPL-2.0,
-   mesmo caminho do SwitchWakerHD/RebrewU) → `uam` → DKSH.
-3. **Empacotar:** `shadercache.bin` (formato em `shader_cache.h`) no SD.
+1. **Entrada:** o cache *transferable* do Cemu para o jogo (todos os shaders
+   de uma jogatina, com o estado de registradores) e o harvest do console.
+2. **Tradução (PC):** R7xx → GLSL com o `LatteDecompiler` do Cemu-nx
+   (`third_party/cemu_latte`, MPL-2.0) → `uam` → DKSH, com um `.meta` por
+   shader (bindings, layout do `ufBlock`, atributos).
+3. **Empacotar:** `shadercache.bin` v2 (formato em `shader_cache.h`) no SD.
+
+No draw, o runtime identifica os shaders **como o Cemu**: hash base
+(programa + layout do fetch shader + ligação das entradas do PS + estado) e
+hash aux (tipos de textura, alpha test…), calculados pelo próprio código do
+Cemu (`src/gfx/latte`). Por isso o HLE do GX2 escreve os mesmos registradores
+que o GX2 real. Shaders que faltam vão para `sdmc:/switch/splatoon_nx/harvest/`
+como `.lsh`, a mesma entrada do tradutor.
 
 Enquanto faltarem shaders, o draw é pulado (ou, com `SetDebugDrawMissing`,
 desenhado em magenta com os shaders de fallback da RomFS, compilados pelo

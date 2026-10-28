@@ -104,7 +104,12 @@ void FlushRing() {
 // ===========================================================================
 // Init / presentation
 // ===========================================================================
-SNX_HLE("gx2", GX2Init) { SNX_INFO("gx2", "GX2Init"); }
+SNX_HLE("gx2", GX2Init) {
+    SNX_INFO("gx2", "GX2Init");
+    // GX2's default viewport-transform control (every Splatoon shader in
+    // Cemu's cache was created with it; it is part of the VS identity hash).
+    Emit([](Writer& w) { w.SetContextReg(reg::PA_CL_VTE_CNTL, 0x43F); });
+}
 SNX_HLE("gx2", GX2Shutdown) {}
 SNX_HLE("gx2", GX2TempGetGPUVersion) { hle::Return(cpu, 2); }
 
@@ -420,33 +425,87 @@ SNX_HLE("gx2", GX2SetBlendConstantColor) {
 // ===========================================================================
 // Shaders
 // ===========================================================================
+// The three setters write the same registers as GX2 (as reproduced by Cemu's
+// GX2_Shader.cpp / GX2_shader_legacy.cpp): shader identity — the hashes the
+// offline shader cache is keyed by — and the decompiled code's input/output
+// linking both depend on them, not just on the program bytes.
+namespace {
+void SetContextRegs(Writer& w, uint32_t first, std::initializer_list<uint32_t> values) {
+    w.SetRegs(kSetContextReg, kContextBase, first, std::span<const uint32_t>(values.begin(), values.size()));
+}
+} // namespace
+
+// void GX2SetVertexShader(const GX2VertexShader*)
+// regs: [0] SQ_PGM_RESOURCES_VS, [1] VGT_PRIMITIVEID_EN, [2] SPI_VS_OUT_CONFIG,
+// [3] out-id count, [4..13] SPI_VS_OUT_ID_n, [14] PA_CL_VS_OUT_CNTL,
+// [16] semantic count, [17..48] SQ_VTX_SEMANTIC_n.
 SNX_HLE("gx2", GX2SetVertexShader) {
     const auto* vs = hle::ArgPtr<const VertexShader>(cpu, 0);
     if (!vs) return;
     NoteProgram(vs->program, vs->size);
+    const uint32_t out_ids = std::min<uint32_t>(vs->regs[3], 10);
+    const uint32_t semantics = std::min<uint32_t>(vs->regs[16], 32);
+    const bool geometry_mode = uint32_t(vs->mode) == 3;   // GX2_SHADER_MODE_GEOMETRY_SHADER
     Emit([&](Writer& w) {
-        w.SetContextReg(reg::SQ_PGM_START_VS, uint32_t(vs->program) >> 8);
-        w.SetContextReg(reg::SQ_PGM_RESOURCES_VS, vs->regs[0]);
+        if (geometry_mode) {   // VS runs as ES; the GS setter owns the VS control registers
+            SetContextRegs(w, reg::SQ_PGM_START_ES,
+                           {uint32_t(vs->program) >> 8, uint32_t(vs->size) >> 3, 0x100000, 0x100000, vs->regs[0]});
+            return;
+        }
+        SetContextRegs(w, reg::SQ_PGM_START_VS,
+                       {uint32_t(vs->program) >> 8, uint32_t(vs->size) >> 3, 0x100000, 0x100000, vs->regs[0]});
+        w.SetContextReg(reg::VGT_PRIMITIVEID_EN, vs->regs[1]);
+        w.SetContextReg(reg::SPI_VS_OUT_CONFIG, vs->regs[2]);
+        w.SetContextReg(reg::PA_CL_VS_OUT_CNTL, vs->regs[14]);
+        uint32_t ids[10];
+        for (uint32_t i = 0; i < out_ids; ++i) ids[i] = vs->regs[4 + i];
+        if (out_ids) w.SetRegs(kSetContextReg, kContextBase, reg::SPI_VS_OUT_ID_0, std::span<const uint32_t>(ids, out_ids));
+        if (vs->has_stream_out) {
+            static constexpr uint32_t kStride[4] = {reg::VGT_STRMOUT_VTX_STRIDE_0, reg::VGT_STRMOUT_VTX_STRIDE_1,
+                                                    reg::VGT_STRMOUT_VTX_STRIDE_2, reg::VGT_STRMOUT_VTX_STRIDE_3};
+            for (uint32_t i = 0; i < 4; ++i) w.SetContextReg(kStride[i], uint32_t(vs->stream_out_stride[i]) >> 2);
+        }
+        if (semantics) {
+            w.SetContextReg(reg::SQ_VTX_SEMANTIC_CLEAR, 0xFFFFFFFFu);
+            uint32_t table[32];
+            for (uint32_t i = 0; i < semantics; ++i) table[i] = vs->regs[17 + i];
+            w.SetRegs(kSetContextReg, kContextBase, reg::SQ_VTX_SEMANTIC_0, std::span<const uint32_t>(table, semantics));
+        }
     });
 }
 
+// void GX2SetPixelShader(const GX2PixelShader*)
+// regs: [0] SQ_PGM_RESOURCES_PS, [1] SQ_PGM_EXPORTS_PS, [2..3] SPI_PS_IN_CONTROL_0/1,
+// [4] input count, [5..36] SPI_PS_INPUT_CNTL_n, [37] CB_SHADER_MASK,
+// [38] CB_SHADER_CONTROL, [39] DB_SHADER_CONTROL, [40] SPI_INPUT_Z.
 SNX_HLE("gx2", GX2SetPixelShader) {
     const auto* ps = hle::ArgPtr<const PixelShader>(cpu, 0);
     if (!ps) return;
     NoteProgram(ps->program, ps->size);
+    const uint32_t inputs = std::min<uint32_t>(ps->regs[4], 32);
     Emit([&](Writer& w) {
-        w.SetContextReg(reg::SQ_PGM_START_PS, uint32_t(ps->program) >> 8);
-        w.SetContextReg(reg::SQ_PGM_RESOURCES_PS, ps->regs[0]);
+        SetContextRegs(w, reg::SQ_PGM_START_PS,
+                       {uint32_t(ps->program) >> 8, uint32_t(ps->size) >> 3, 0x100000, 0x100000, ps->regs[0]});
         w.SetContextReg(reg::SQ_PGM_EXPORTS_PS, ps->regs[1]);
+        SetContextRegs(w, reg::SPI_PS_IN_CONTROL_0, {ps->regs[2], ps->regs[3]});
+        uint32_t cntl[32];
+        for (uint32_t i = 0; i < inputs; ++i) cntl[i] = ps->regs[5 + i];
+        if (inputs) w.SetRegs(kSetContextReg, kContextBase, reg::SPI_PS_INPUT_CNTL_0, std::span<const uint32_t>(cntl, inputs));
+        w.SetContextReg(reg::CB_SHADER_MASK, ps->regs[37]);
+        w.SetContextReg(reg::CB_SHADER_CONTROL, ps->regs[38]);
+        w.SetContextReg(reg::DB_SHADER_CONTROL, ps->regs[39]);
+        w.SetContextReg(reg::SPI_INPUT_Z, ps->regs[40]);
     });
 }
 
+// void GX2SetFetchShader(const GX2FetchShader*) — program + instance step rates
 SNX_HLE("gx2", GX2SetFetchShader) {
     const auto* fs = hle::ArgPtr<const FetchShader>(cpu, 0);
     if (!fs) return;
     Emit([&](Writer& w) {
-        w.SetContextReg(reg::SQ_PGM_START_FS, uint32_t(fs->program) >> 8);
-        w.SetContextReg(reg::SQ_PGM_RESOURCES_FS, fs->sq_pgm_resources_fs);
+        SetContextRegs(w, reg::SQ_PGM_START_FS, {uint32_t(fs->program) >> 8, uint32_t(fs->size) >> 3, 0x10000, 0x10000,
+                                                 uint32_t(fs->sq_pgm_resources_fs)});
+        SetContextRegs(w, reg::VGT_INSTANCE_STEP_RATE_0, {uint32_t(fs->divisors[0]), uint32_t(fs->divisors[1])});
     });
 }
 
@@ -759,6 +818,7 @@ SNX_HLE("gx2", GX2SetDefaultState) {
         w.SetContextReg(reg::DB_DEPTH_CONTROL, (3u << 4) | 0x6);   // LEQUAL, test+write
         w.SetContextReg(reg::PA_SU_SC_MODE_CNTL, 0);
         w.SetContextReg(reg::CB_COLOR_CONTROL, 0);
+        w.SetContextReg(reg::PA_CL_VTE_CNTL, 0x43F);
     });
 }
 

@@ -339,7 +339,7 @@ int main(int argc, char** argv) {
               "  sdmc:/switch/splatoon_nx/game/{code,content,meta}");
     if (!SetupGuest(*app)) Fatal("Guest setup failed — see sdmc:/switch/splatoon_nx/logs");
 
-    if (!app->renderer.Init(std::string(kRoot) + "/shadercache.bin", std::string(kRoot) + "/shader_harvest.bin"))
+    if (!app->renderer.Init(std::string(kRoot) + "/shadercache.bin", std::string(kRoot) + "/harvest"))
         Fatal("deko3d initialisation failed");
     app->renderer.SetLayoutProvider([] { return g_app->screen.Layout(); });
     gx2::SetBackend(&app->renderer);

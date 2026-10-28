@@ -25,8 +25,8 @@ def main(meta_dir, dksh_dir, out_path):
     entries, missing = [], []
     for meta_path in sorted(meta_dir.glob('*.meta')):
         meta = meta_path.read_bytes()
-        if meta[:4] != b'SNXM' or struct.unpack_from('<I', meta, 4)[0] != 1:
-            raise SystemExit(f'{meta_path}: not a version 1 shader meta')
+        if meta[:4] != b'SNXM' or struct.unpack_from('<I', meta, 4)[0] != 2:
+            raise SystemExit(f'{meta_path}: not a version 2 shader meta')
         shader_type, base, aux = struct.unpack_from('<IQQ', meta, 8)
         dksh_path = dksh_dir / (meta_path.stem + '.dksh')
         if not dksh_path.exists():

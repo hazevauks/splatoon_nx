@@ -44,6 +44,8 @@ struct CompositeLayout {
 
 struct RendererStats {
     uint32_t frames = 0, draws = 0, draws_skipped = 0, clears = 0, scan_copies = 0;
+    // Offline shader cache lookups per draw (both stages found = resolved).
+    uint32_t draws_resolved = 0, vs_misses = 0, ps_misses = 0;
 };
 
 class DkRenderer final : public gx2::GpuBackend {
@@ -123,6 +125,10 @@ private:
     bool targets_dirty_ = true;
 
     std::unique_ptr<ShaderCache> shaders_;
+    // Distinct shaders seen so far (stage-tagged base hash -> found in cache).
+    std::unordered_map<uint64_t, bool> seen_shaders_;
+    void NoteShader(bool vertex, uint64_t base, bool found, uint64_t program_hash, uint64_t fetch_key,
+                    uint64_t ps_input_key);
     // Runtime's own shaders (RomFS). Draws whose game shaders are not in the
     // cache are rendered flat magenta with these when debug_draw_missing_ is
     // set, so geometry is visible while the shader harvest is incomplete.

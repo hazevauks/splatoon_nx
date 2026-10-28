@@ -3,7 +3,11 @@
 
 #include "common/bswap.h"
 #include "common/log.h"
+#include "gfx/latte/shader_identity.h"
 
+#include <sys/stat.h>
+
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -12,10 +16,12 @@ namespace splatnx::gfx {
 
 namespace {
 
-constexpr uint32_t kMagic = 0x53584E53;   // 'SNXS' little-endian
-constexpr uint32_t kVersion = 1;
+constexpr uint32_t kMagic = 0x53584E53;       // 'SNXS' little-endian
+constexpr uint32_t kVersion = 2;
+constexpr uint32_t kMetaMagic = 0x4D584E53;   // 'SNXM'
+constexpr uint32_t kMetaVersion = 2;
+constexpr uint32_t kCompactRegs = 1854;       // Cemu's compacted register state
 
-// DKSH header (from deko3d's examples / uam output).
 struct DkshHeader {
     uint32_t magic;          // 'DKSH'
     uint32_t header_sz;      // sizeof(DkshHeader)
@@ -25,15 +31,83 @@ struct DkshHeader {
     uint32_t num_programs;
 };
 
+/// Little-endian cursor over a meta block.
+class MetaReader {
+public:
+    explicit MetaReader(std::span<const uint8_t> d) : d_(d) {}
+    template <typename T>
+    T Get() {
+        T v{};
+        if (pos_ + sizeof(T) > d_.size()) {
+            error_ = true;
+            return v;
+        }
+        std::memcpy(&v, d_.data() + pos_, sizeof(T));
+        pos_ += sizeof(T);
+        return v;
+    }
+    [[nodiscard]] bool Ok() const { return !error_ && pos_ == d_.size(); }
+
+private:
+    std::span<const uint8_t> d_;
+    size_t pos_ = 0;
+    bool error_ = false;
+};
+
 } // namespace
 
-uint64_t ShaderKey(std::span<const uint8_t> program, ShaderStage stage) {
-    uint64_t h = 0xCBF29CE484222325ull;
-    for (uint8_t b : program) {
-        h ^= b;
-        h *= 0x100000001B3ull;
+bool ParseShaderMeta(std::span<const uint8_t> data, ShaderMeta& m) {
+    MetaReader r(data);
+    if (r.Get<uint32_t>() != kMetaMagic || r.Get<uint32_t>() != kMetaVersion) return false;
+    m.stage = ShaderStage(r.Get<uint32_t>());
+    m.base = r.Get<uint64_t>();
+    m.aux = r.Get<uint64_t>();
+    m.uniform_mode = r.Get<uint8_t>();
+    m.uf_block_binding = r.Get<int8_t>();
+    m.off_remapped = r.Get<int32_t>();
+    m.off_uniform_register = r.Get<int32_t>();
+    m.count_uniform_register = r.Get<int32_t>();
+    m.off_alpha_test_ref = r.Get<int32_t>();
+    m.off_point_size = r.Get<int32_t>();
+    m.off_frag_coord_scale = r.Get<int32_t>();
+    m.off_window_to_clip = r.Get<int32_t>();
+    m.off_vertices_per_instance = r.Get<int32_t>();
+    m.uf_block_size = r.Get<int32_t>();
+    for (auto& v : m.off_tex_scale) v = r.Get<int32_t>();
+    const uint32_t remaps = r.Get<uint32_t>();
+    if (remaps > 4096) return false;
+    m.remapped.resize(remaps);
+    for (auto& e : m.remapped) {
+        e.is_register = r.Get<uint8_t>() != 0;
+        e.bank = r.Get<uint8_t>();
+        r.Get<uint16_t>();
+        e.index = r.Get<uint32_t>();
+        e.mapped = r.Get<uint32_t>();
     }
-    return h ^ (uint64_t(stage) << 62);
+    for (auto& b : m.uniform_buffer_binding) b = r.Get<int8_t>();
+    const uint8_t textures = r.Get<uint8_t>();
+    m.textures.resize(textures);
+    m.texture_units.resize(textures);
+    for (uint32_t i = 0; i < textures; ++i) {
+        auto& t = m.textures[i];
+        t.unit = r.Get<uint8_t>();
+        t.binding = r.Get<int8_t>();
+        t.dim = r.Get<uint8_t>();
+        t.is_integer = r.Get<uint8_t>() != 0;
+        t.depth_compare = r.Get<uint8_t>() != 0;
+        r.Get<uint8_t>();
+        t.sampler = r.Get<uint16_t>();
+        m.texture_units[i] = t.unit;
+    }
+    m.attributes.resize(r.Get<uint16_t>());
+    for (auto& a : m.attributes) {
+        a.semantic = r.Get<uint8_t>();
+        a.location = r.Get<uint8_t>();
+    }
+    m.color_output_mask = r.Get<uint32_t>();
+    m.output_parameter_mask = r.Get<uint32_t>();
+    m.streamout_mask = r.Get<uint32_t>();
+    return r.Ok();
 }
 
 ShaderCache::ShaderCache(DkDevice device, uint32_t code_arena_size) {
@@ -57,21 +131,32 @@ bool ShaderCache::Load(const std::string& cache_path) {
     file_.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
     if (file_.size() < 12 || load_le<uint32_t>(file_.data()) != kMagic ||
         load_le<uint32_t>(file_.data() + 4) != kVersion) {
-        SNX_ERROR("shader", "%s: bad header", cache_path.c_str());
+        SNX_ERROR("shader", "%s: not a version %u shader cache (rebuild it with tools/latte)", cache_path.c_str(),
+                  kVersion);
         file_.clear();
         return false;
     }
     const uint32_t count = load_le<uint32_t>(file_.data() + 8);
+    entries_.reserve(count);
     size_t pos = 12;
-    for (uint32_t i = 0; i < count && pos + 16 <= file_.size(); ++i) {
-        const uint64_t key = load_le<uint64_t>(file_.data() + pos);
-        const uint32_t size = load_le<uint32_t>(file_.data() + pos + 12);
-        pos += 16;
-        if (pos + size > file_.size()) break;
-        index_[key] = {uint32_t(pos), size};
-        pos += (size + 3) & ~3u;
+    for (uint32_t i = 0; i < count && pos + 28 <= file_.size(); ++i) {
+        const uint32_t meta_size = load_le<uint32_t>(file_.data() + pos + 20);
+        const uint32_t dksh_size = load_le<uint32_t>(file_.data() + pos + 24);
+        pos += 28;
+        if (pos + meta_size + dksh_size > file_.size()) break;
+        Entry e;
+        if (!ParseShaderMeta({file_.data() + pos, meta_size}, e.meta)) {
+            SNX_ERROR("shader", "%s: bad meta in entry %u", cache_path.c_str(), i);
+            break;
+        }
+        e.dksh_offset = uint32_t(pos + meta_size);
+        e.dksh_size = dksh_size;
+        pos = (pos + meta_size + dksh_size + 3) & ~size_t(3);
+        by_base_[IndexKey(e.meta.stage, e.meta.base)].push_back(uint32_t(entries_.size()));
+        entries_.push_back(std::move(e));
     }
-    SNX_INFO("shader", "shader cache: %zu programs", index_.size());
+    SNX_INFO("shader", "shader cache: %zu shaders, %zu distinct base hashes (%zu MiB)", entries_.size(),
+             by_base_.size(), file_.size() >> 20);
     return true;
 }
 
@@ -101,25 +186,29 @@ bool ShaderCache::Upload(std::span<const uint8_t> dksh, DkShader& out) {
     return true;
 }
 
-const DkShader* ShaderCache::Get(std::span<const uint8_t> program, ShaderStage stage) {
-    const uint64_t key = ShaderKey(program, stage);
-    if (auto it = loaded_.find(key); it != loaded_.end()) {
-        ++hits_;
-        return it->second.get();
+CachedShader ShaderCache::Find(ShaderStage stage, uint64_t base, const uint32_t* regs) {
+    auto it = by_base_.find(IndexKey(stage, base));
+    if (it == by_base_.end()) return {};
+    for (uint32_t index : it->second) {
+        Entry& e = entries_[index];
+        if (e.bad) continue;
+        const uint64_t aux = stage == ShaderStage::Vertex
+                                 ? latte::VertexAuxHash(e.meta.streamout_mask, e.meta.texture_units, regs)
+                                 : latte::PixelAuxHash(e.meta.texture_units, regs);
+        if (aux != e.meta.aux) continue;
+        if (!e.loaded) {
+            auto shader = std::make_unique<DkShader>();
+            if (!Upload(std::span<const uint8_t>(file_).subspan(e.dksh_offset, e.dksh_size), *shader)) {
+                SNX_ERROR("shader", "DKSH upload failed for %016llx/%016llx", (unsigned long long)base,
+                          (unsigned long long)aux);
+                e.bad = true;
+                return {};
+            }
+            e.loaded = std::move(shader);
+        }
+        return {&e.meta, e.loaded.get()};
     }
-    auto idx = index_.find(key);
-    if (idx == index_.end()) {
-        RecordMiss(key, stage, program);
-        return nullptr;
-    }
-    auto shader = std::make_unique<DkShader>();
-    if (!Upload(std::span<const uint8_t>(file_).subspan(idx->second.first, idx->second.second), *shader)) {
-        SNX_ERROR("shader", "corrupt DKSH for key %016llx", (unsigned long long)key);
-        index_.erase(idx);
-        return nullptr;
-    }
-    ++hits_;
-    return (loaded_[key] = std::move(shader)).get();
+    return {};
 }
 
 bool ShaderCache::LoadDksh(const std::string& path, DkShader& out) {
@@ -129,20 +218,40 @@ bool ShaderCache::LoadDksh(const std::string& path, DkShader& out) {
     return Upload(data, out);
 }
 
-void ShaderCache::RecordMiss(uint64_t key, ShaderStage stage, std::span<const uint8_t> program) {
-    if (!misses_.insert(key).second) return;
-    SNX_DEBUG("shader", "miss %016llx (%s, %zu bytes)", (unsigned long long)key,
-              stage == ShaderStage::Vertex ? "VS" : "PS", program.size());
-    if (harvest_path_.empty()) return;
-    std::FILE* f = std::fopen(harvest_path_.c_str(), "ab");
+void ShaderCache::Harvest(ShaderStage stage, uint64_t base, const uint32_t* regs,
+                          std::span<const uint8_t> fetch_program, std::span<const uint8_t> program) {
+    if (harvest_dir_.empty() || !harvested_.insert(IndexKey(stage, base)).second) return;
+    mkdir(harvest_dir_.c_str(), 0777);
+    char name[64];
+    std::snprintf(name, sizeof(name), "/%s_%016llx.lsh", stage == ShaderStage::Vertex ? "vs" : "ps",
+                  (unsigned long long)base);
+    std::FILE* f = std::fopen((harvest_dir_ + name).c_str(), "wb");
     if (!f) return;
-    // Same entry layout as the cache, but the payload is the raw R7xx program
-    // (big-endian, as in guest memory) for the PC-side translator.
-    const uint32_t stage_u = uint32_t(stage), size = uint32_t(program.size());
-    std::fwrite(&key, 8, 1, f);
-    std::fwrite(&stage_u, 4, 1, f);
-    std::fwrite(&size, 4, 1, f);
-    std::fwrite(program.data(), 1, program.size(), f);
+    // .lsh as written by tools/cemu_shader_cache.cpp; aux 0 = unknown (the
+    // translator recomputes it from the decompiled shader).
+    std::vector<uint32_t> compact(kCompactRegs);
+    latte::CompactRegisters(regs, compact.data());
+    auto put = [&](const void* p, size_t n) { std::fwrite(p, 1, n, f); };
+    const uint32_t version = 1, type = uint32_t(stage), flags = 0, nregs = kCompactRegs;
+    const uint64_t aux = 0;
+    put("SNXL", 4);
+    put(&version, 4);
+    put(&type, 4);
+    put(&base, 8);
+    put(&aux, 8);
+    put(&flags, 4);
+    put(&nregs, 4);
+    put(compact.data(), compact.size() * 4);
+    const uint32_t nprog = stage == ShaderStage::Vertex ? 2 : 1;
+    put(&nprog, 4);
+    auto put_program = [&](uint32_t kind, std::span<const uint8_t> p) {
+        const uint32_t size = uint32_t(p.size());
+        put(&kind, 4);
+        put(&size, 4);
+        put(p.data(), p.size());
+    };
+    if (stage == ShaderStage::Vertex) put_program(0, fetch_program);
+    put_program(1, program);
     std::fclose(f);
 }
 

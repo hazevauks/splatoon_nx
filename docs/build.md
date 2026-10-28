@@ -243,9 +243,14 @@ Pendências:
 - 8 vertex shaders usam 17 atributos e o `uam` do devkitPro aceita 16;
   falta compilar um `uam` com o patch de 32 atributos (o mesmo do Cemu-nx /
   tico-Cemu, `uam-32-vertex-attributes.patch`).
-- O runtime ainda lê o formato 1 do `shadercache.bin`: precisa calcular os
-  hashes do Cemu (base/aux) na hora do draw e seguir as convenções de
-  binding do `.meta`.
+- O runtime já lê o `shadercache.bin` v2 e acha os shaders pelos hashes do
+  Cemu (a porta dos hashes reproduz 6096/6096 base e 6095/6096 aux do cache
+  do Cemu). Falta ligar os recursos de cada shader conforme o `.meta`
+  (ufBlock, uniform buffers, atributos crus, texturas) para desenhar.
+
+Shaders que o console não achar no cache ficam em
+`sdmc:/switch/splatoon_nx/harvest/*.lsh`; copie para o PC e rode o
+`latte_translate` nessa pasta (mesmo formato do cache do Cemu extraído).
 
 ## CI (GitHub Actions)
 

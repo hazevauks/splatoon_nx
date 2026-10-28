@@ -81,6 +81,24 @@ add_library(splatnx_loader STATIC
     src/loader/rpx.cpp)
 target_link_libraries(splatnx_loader PUBLIC splatnx_common PRIVATE ZLIB::ZLIB splatnx_warnings)
 
+# Cemu's Latte shader code (third_party/cemu_latte, MPL-2.0) that both the
+# offline translator and the runtime need: fetch-shader parsing, the PS input
+# table and the shader identity hashes. Compiled against the MIT shims in
+# tools/latte/shim (force-included stand-in for Cemu's precompiled header).
+# Consumers define the Cemu globals (LatteGPUState, g_renderer) themselves.
+set(CEMU_LATTE_DIR ${CMAKE_SOURCE_DIR}/third_party/cemu_latte/src)
+function(splatnx_use_cemu_latte target)
+    target_include_directories(${target} PRIVATE
+        ${CMAKE_SOURCE_DIR}/tools/latte/shim ${CMAKE_SOURCE_DIR}/tools/latte/shim/Cafe
+        ${CEMU_LATTE_DIR} ${CEMU_LATTE_DIR}/Cafe ${CMAKE_SOURCE_DIR}/tools ${CMAKE_SOURCE_DIR}/src)
+    target_compile_options(${target} PRIVATE -include ${CMAKE_SOURCE_DIR}/tools/latte/shim/cemu_pch.h -w)
+endfunction()
+add_library(splatnx_cemu_latte STATIC
+    ${CEMU_LATTE_DIR}/Cafe/HW/Latte/Core/FetchShader.cpp
+    ${CEMU_LATTE_DIR}/glue/LatteShaderGlue.cpp
+    ${CEMU_LATTE_DIR}/glue/LatteShaderHash.cpp)
+splatnx_use_cemu_latte(splatnx_cemu_latte)
+
 # -----------------------------------------------------------------------------
 # Switch runtime + NRO
 # -----------------------------------------------------------------------------
@@ -115,8 +133,14 @@ if(SPLATNX_SWITCH)
         # Entry point
         src/platform/switch/main.cpp)
 
+    # Bridge to Cemu's shader identity (src/gfx/latte): built with Cemu's
+    # headers, exposes plain types to the rest of the runtime.
+    add_library(splatnx_latte_bridge STATIC src/gfx/latte/shader_identity.cpp)
+    splatnx_use_cemu_latte(splatnx_latte_bridge)
+    target_link_libraries(splatnx_latte_bridge PUBLIC splatnx_cemu_latte)
+
     target_link_libraries(splatoon_nx PRIVATE
-        splatnx_assets splatnx_loader splatnx_common splatnx_warnings)
+        splatnx_assets splatnx_loader splatnx_common splatnx_warnings splatnx_latte_bridge)
 
     if(SPLATNX_DEKO3D_DEBUG)
         target_link_libraries(splatoon_nx PRIVATE deko3dd)
@@ -215,26 +239,20 @@ if(NOT SPLATNX_SWITCH)
         target_include_directories(cemu_shader_cache PRIVATE tools)
         target_link_libraries(cemu_shader_cache PRIVATE ZLIB::ZLIB splatnx_zstd splatnx_warnings)
 
-        # Latte -> GLSL translator built on Cemu's decompiler (third_party/
-        # cemu_latte, MPL-2.0) with MIT shims for the Cemu infrastructure it
-        # touches (tools/latte/shim). Host only, never linked into the NRO.
-        set(CEMU_LATTE_DIR ${CMAKE_SOURCE_DIR}/third_party/cemu_latte/src)
+        # Latte -> GLSL translator: Cemu's decompiler on top of splatnx_cemu_latte.
+        # Host only, never linked into the NRO.
         add_executable(latte_translate
             tools/latte/latte_translate.cpp
             tools/latte/shim/gs_copy_shader_stub.cpp
-            ${CEMU_LATTE_DIR}/glue/LatteShaderGlue.cpp
-            ${CEMU_LATTE_DIR}/Cafe/HW/Latte/Core/FetchShader.cpp
             ${CEMU_LATTE_DIR}/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompiler.cpp
             ${CEMU_LATTE_DIR}/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerAnalyzer.cpp
             ${CEMU_LATTE_DIR}/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerEmitGLSL.cpp
             ${CEMU_LATTE_DIR}/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerEmitGLSLAttrDecoder.cpp
             ${CEMU_LATTE_DIR}/Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompilerRegisterDataTypeTracker.cpp)
-        target_include_directories(latte_translate PRIVATE
-            tools/latte/shim tools/latte/shim/Cafe ${CEMU_LATTE_DIR} ${CEMU_LATTE_DIR}/Cafe tools)
+        splatnx_use_cemu_latte(latte_translate)
         # ENABLE_DEKO3D: Cemu only emits GLSL when built with a GLSL backend.
         target_compile_definitions(latte_translate PRIVATE ENABLE_DEKO3D)
-        target_compile_options(latte_translate PRIVATE
-            -include ${CMAKE_SOURCE_DIR}/tools/latte/shim/cemu_pch.h -w)
+        target_link_libraries(latte_translate PRIVATE splatnx_cemu_latte)
     endif()
 
     if(SPLATNX_BUILD_TESTS)

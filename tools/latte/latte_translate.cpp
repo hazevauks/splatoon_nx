@@ -15,6 +15,7 @@
 #include "Cafe/HW/Latte/Core/LatteShader.h"
 #include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompiler.h"
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
+#include "glue/LatteShaderHash.h"
 #include "util/helpers/StringBuf.h"
 
 #include <chrono>
@@ -63,7 +64,7 @@ std::string MakeUamReady(std::string_view src) {
 /// Runtime contract of one translated shader, written next to its GLSL as
 /// <name>.meta (little-endian) and packed with the DKSH into shadercache.bin.
 /// Everything is Cemu's *Vulkan* mapping, the layout MakeUamReady keeps.
-///   'SNXM', u32 version 1, u32 type (0 VS, 1 GS, 2 PS), u64 base, u64 aux
+///   'SNXM', u32 version 2, u32 type (0 VS, 1 GS, 2 PS), u64 base, u64 aux
 ///   u8 uniformMode, i8 ufBlockBinding,
 ///   i32 offsets {remapped, uniformRegister, count_uniformRegister,
 ///                alphaTestRef, pointSize, fragCoordScale,
@@ -74,7 +75,7 @@ std::string MakeUamReady(std::string_view src) {
 ///   u8 n, n x {u8 unit, i8 binding, u8 dim, u8 isInteger, u8 depthCompare,
 ///              u8 0, u16 samplerAssignment}
 ///   u16 n, n x {u8 semanticId, u8 location}        (vertex attributes)
-///   u32 pixelColorOutputMask, u32 outputParameterMask
+///   u32 pixelColorOutputMask, u32 outputParameterMask, u32 streamoutWriteMask
 void WriteMeta(const std::filesystem::path& path, uint32_t type, uint64_t base, uint64_t aux,
                const LatteDecompilerShader& s, const LatteDecompilerOutput_t& out) {
     std::ofstream f(path, std::ios::binary);
@@ -82,7 +83,7 @@ void WriteMeta(const std::filesystem::path& path, uint32_t type, uint64_t base, 
     const auto& off = out.uniformOffsetsVK;
     const auto& map = out.resourceMappingVK;
     f.write("SNXM", 4);
-    put(uint32_t(1));
+    put(uint32_t(2));
     put(type);
     put(base);
     put(aux);
@@ -123,6 +124,7 @@ void WriteMeta(const std::filesystem::path& path, uint32_t type, uint64_t base, 
     }
     put(uint32_t(s.pixelColorOutputMask));
     put(uint32_t(s.outputParameterMask));
+    put(uint32_t(s.streamoutBufferWriteMask.to_ulong()));
 }
 
 struct LshFile {
@@ -179,6 +181,7 @@ int main(int argc, char** argv) {
     if (files.size() > limit) files.resize(limit);
 
     size_t ok[3] = {}, failed[3] = {}, bad_files = 0;
+    size_t base_match = 0, aux_match = 0, hashed = 0;   // Cemu identity, recomputed like the runtime
     const auto t0 = std::chrono::steady_clock::now();
     const bool verbose = std::getenv("LATTE_TRANSLATE_VERBOSE") != nullptr;
     for (const auto& path : files) {
@@ -203,6 +206,8 @@ int main(int argc, char** argv) {
             ++failed[f.type];
             continue;
         }
+        uint64_t base_hash = 0;
+        const uint64_t ps_key = LatteSHRC_GetPSInputTable()->key;
         if (f.type == 0) {
             std::vector<uint8_t>& fs = f.programs[0];
             const auto fs_hash = LatteFetchShader::CalculateCacheHash(fs.data(), uint32(fs.size()));
@@ -212,8 +217,13 @@ int main(int argc, char** argv) {
                                                                 uint32(fs.size()));
             LatteDecompiler_DecompileVertexShader(f.base, regs, main_prog.data(), uint32(main_prog.size()), fetch, options,
                                                   &out);
+            base_hash = cemu_latte::VertexBaseHash(reinterpret_cast<const uint32_t*>(main_prog.data()),
+                                                   uint32(main_prog.size()), options.usesGeometryShader, fetch->key,
+                                                   ps_key, regs);
         } else if (f.type == 2) {
             LatteDecompiler_DecompilePixelShader(f.base, regs, main_prog.data(), uint32(main_prog.size()), options, &out);
+            base_hash = cemu_latte::PixelBaseHash(reinterpret_cast<const uint32_t*>(main_prog.data()),
+                                                  uint32(main_prog.size()), options.usesGeometryShader, 0, ps_key);
         } else {
             LatteDecompiler_DecompileGeometryShader(f.base, regs, main_prog.data(), uint32(main_prog.size()),
                                                     f.programs[2].data(), uint32(f.programs[2].size()), f.flags,
@@ -226,14 +236,32 @@ int main(int argc, char** argv) {
                              !shader ? "no shader" : shader->hasError ? "decompiler error" : "no source");
             continue;
         }
+        // The meta carries the identity the runtime recomputes (gfx/latte/
+        // shader_identity.h). For Cemu-cache input it equals the stored one
+        // (checked here); harvested .lsh files store aux 0 = unknown.
+        uint64_t aux_hash = f.aux;
+        if (f.type != 1) {
+            aux_hash = f.type == 0 ? cemu_latte::VertexAuxHash(uint32_t(shader->streamoutBufferWriteMask.to_ulong()),
+                                                               shader->textureUnitList, shader->textureUnitListCount,
+                                                               regs)
+                                   : cemu_latte::PixelAuxHash(shader->textureUnitList, shader->textureUnitListCount,
+                                                              regs);
+            ++hashed;
+            base_match += base_hash == f.base;
+            aux_match += aux_hash == f.aux;
+        } else {
+            base_hash = f.base;
+        }
         const std::string source = MakeUamReady({shader->strBuf_shaderSource->c_str(), shader->strBuf_shaderSource->getLen()});
         std::ofstream glsl(out_dir / path.filename().replace_extension(".glsl"), std::ios::binary);
         glsl.write(source.data(), std::streamsize(source.size()));
-        WriteMeta(out_dir / path.filename().replace_extension(".meta"), f.type, f.base, f.aux, *shader, out);
+        WriteMeta(out_dir / path.filename().replace_extension(".meta"), f.type, base_hash, aux_hash, *shader, out);
         ++ok[f.type];
     }
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("vertex %zu ok / %zu failed, geometry %zu / %zu, pixel %zu / %zu, unreadable %zu (%.1f s)\n", ok[0],
                 failed[0], ok[1], failed[1], ok[2], failed[2], bad_files, secs);
+    std::printf("Cemu identity reproduced: base hash %zu / %zu, aux hash %zu / %zu\n", base_match, hashed, aux_match,
+                hashed);
     return (failed[0] + failed[1] + failed[2] + bad_files) ? 1 : 0;
 }

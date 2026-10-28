@@ -65,6 +65,8 @@ public:
 
     [[nodiscard]] uint32_t Reg(uint32_t index) const { return regs_[index & 0xFFFF]; }
     void SetReg(uint32_t index, uint32_t value) { regs_[index & 0xFFFF] = value; }
+    /// Whole register file (0x10000 dwords), the layout Cemu's shader code reads.
+    [[nodiscard]] const uint32_t* RawRegs() const { return regs_.data(); }
     [[nodiscard]] float RegF(uint32_t index) const;
 
     // Decoders -------------------------------------------------------------

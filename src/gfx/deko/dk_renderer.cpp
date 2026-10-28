@@ -4,6 +4,7 @@
 #include "common/bswap.h"
 #include "common/log.h"
 #include "gfx/gx2/gx2_formats.h"
+#include "gfx/latte/shader_identity.h"
 #include "os/memory/guest_memory.h"
 
 #include <switch.h>
@@ -21,7 +22,7 @@ namespace {
 constexpr uint32_t kSurfacePoolSize = 192u << 20;   // render targets
 constexpr uint32_t kCmdMemSize = 4u << 20;           // 2 x 2 MiB
 constexpr uint32_t kUploadSize = 64u << 20;          // 2 x 32 MiB
-constexpr uint32_t kShaderArenaSize = 32u << 20;
+constexpr uint32_t kShaderArenaSize = 64u << 20;   // all of Splatoon's translated shader code is ~47 MiB
 
 uint32_t AlignUp(uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); }
 
@@ -116,7 +117,7 @@ bool DkRenderer::Init(const std::string& shader_cache_path, const std::string& h
 
     shaders_ = std::make_unique<ShaderCache>(device_, kShaderArenaSize);
     shaders_->Load(shader_cache_path);
-    shaders_->SetHarvestPath(harvest_path);
+    shaders_->SetHarvestDir(harvest_path);
     fallback_loaded_ = shaders_->LoadDksh("romfs:/shaders/splatnx_fallback_vsh.dksh", fallback_vs_) &&
                        shaders_->LoadDksh("romfs:/shaders/splatnx_fallback_fsh.dksh", fallback_ps_);
     if (!fallback_loaded_) SNX_WARN("gfx", "fallback shaders missing from RomFS");
@@ -287,6 +288,12 @@ void DkRenderer::FillScanBuffer(ScanTarget target, float r, float g, float b) {
 
 void DkRenderer::SwapScanBuffers() {
     BeginFrameIfNeeded();
+    if (stats_.frames % 300 == 0 && stats_.draws) {
+        size_t hits = 0;
+        for (const auto& [key, found] : seen_shaders_) hits += found;
+        SNX_INFO("shader", "frame %u: %zu/%zu distinct shaders in cache; draws %u resolved, %u VS / %u PS misses",
+                 stats_.frames, hits, seen_shaders_.size(), stats_.draws_resolved, stats_.vs_misses, stats_.ps_misses);
+    }
     const CompositeLayout layout = layout_provider_ ? layout_provider_() : CompositeLayout{};
     const int slot = dkQueueAcquireImage(queue_, swapchain_);
 
@@ -533,27 +540,62 @@ bool DkRenderer::SetupVertexInput(const GpuState& st, const FetchLayout& fetch) 
     return true;
 }
 
+void DkRenderer::NoteShader(bool vertex, uint64_t base, bool found, uint64_t program_hash, uint64_t fetch_key,
+                            uint64_t ps_input_key) {
+    const uint64_t key = base ^ (vertex ? 0 : (1ull << 63));
+    auto [it, inserted] = seen_shaders_.emplace(key, found);
+    if (!inserted) return;
+    // First sight of each shader: enough to compare misses with the Cemu cache.
+    if (seen_shaders_.size() <= 256)
+        SNX_INFO("shader", "%s %016llx %s (program %016llx, fetch %016llx, ps inputs %016llx)", vertex ? "VS" : "PS",
+                 (unsigned long long)base, found ? "hit " : "MISS", (unsigned long long)program_hash,
+                 (unsigned long long)fetch_key, (unsigned long long)ps_input_key);
+}
+
 void DkRenderer::Draw(const GpuState& st, const DrawCall& d, const FetchLayout* fetch) {
     BeginFrameIfNeeded();
     ++stats_.draws;
 
-    const uint32_t vs_addr = st.VertexProgram(), ps_addr = st.PixelProgram();
-    const uint32_t vs_size = st.ProgramSize(vs_addr), ps_size = st.ProgramSize(ps_addr);
-    if (!fetch || !vs_size || !ps_size) {
+    if (!fetch) {
         ++stats_.draws_skipped;
         return;
     }
+    // Identify the shaders the way Cemu does and look them up in the offline
+    // cache; missing ones are harvested (.lsh) for the PC translator.
     auto& mem = os::Mem();
-    const DkShader* vs = shaders_->Get({mem.Ptr<const uint8_t>(vs_addr), vs_size}, ShaderStage::Vertex);
-    const DkShader* ps = shaders_->Get({mem.Ptr<const uint8_t>(ps_addr), ps_size}, ShaderStage::Pixel);
-    if (!vs || !ps) {   // not translated yet: harvested for the offline pipeline
-        if (!debug_draw_missing_) {
-            ++stats_.draws_skipped;
-            return;
-        }
-        vs = &fallback_vs_;
-        ps = &fallback_ps_;
+    const uint32_t* regs = st.RawRegs();
+    const latte::BaseHashes ids = latte::ComputeBaseHashes(regs, mem.Base());
+    if (!ids.ok) {
+        ++stats_.draws_skipped;
+        return;
     }
+    const CachedShader vs_entry = shaders_->Find(ShaderStage::Vertex, ids.vertex, regs);
+    const CachedShader ps_entry = shaders_->Find(ShaderStage::Pixel, ids.pixel, regs);
+    auto program = [&](uint32_t start_reg) {
+        return std::span<const uint8_t>(mem.Ptr<const uint8_t>(regs[start_reg] << 8), regs[start_reg + 1] << 3);
+    };
+    if (!vs_entry) {
+        ++stats_.vs_misses;
+        shaders_->Harvest(ShaderStage::Vertex, ids.vertex, regs, program(pm4::reg::SQ_PGM_START_FS),
+                          program(pm4::reg::SQ_PGM_START_VS));
+    }
+    if (!ps_entry) {
+        ++stats_.ps_misses;
+        shaders_->Harvest(ShaderStage::Pixel, ids.pixel, regs, {}, program(pm4::reg::SQ_PGM_START_PS));
+    }
+    NoteShader(true, ids.vertex, bool(vs_entry), ids.vs_program, ids.fetch_key, ids.ps_input_key);
+    NoteShader(false, ids.pixel, bool(ps_entry), ids.ps_program, 0, ids.ps_input_key);
+    if (vs_entry && ps_entry) ++stats_.draws_resolved;
+
+    // Binding the translated shaders' resources (uf block, uniform buffers,
+    // raw vertex attributes, textures — ShaderMeta) comes next; until then
+    // draws are only identified, or drawn flat with the debug fallback.
+    if (!debug_draw_missing_) {
+        ++stats_.draws_skipped;
+        return;
+    }
+    const DkShader* vs = &fallback_vs_;
+    const DkShader* ps = &fallback_ps_;
 
     BindTargets(st);
     ApplyFixedFunction(st);
