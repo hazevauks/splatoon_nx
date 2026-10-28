@@ -207,6 +207,10 @@ std::atomic<uint32_t> g_frames{0};
 void OnPresent() {
     g_frames.fetch_add(1, std::memory_order_relaxed);
     g_app->input.Update();
+    // L3 + R3: capture the next frame (render targets to <root>/dump).
+    constexpr uint64_t kDumpCombo = HidNpadButton_StickL | HidNpadButton_StickR;
+    if ((g_app->input.SwitchButtons() & kDumpCombo) == kDumpCombo && (g_app->input.SwitchButtonsDown() & kDumpCombo))
+        g_app->renderer.RequestFrameDump();
     g_app->screen.Update(g_app->input);
     input::PublishSample(g_app->input.Sample());
 }

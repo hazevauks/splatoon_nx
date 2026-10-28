@@ -130,6 +130,7 @@ if(SPLATNX_SWITCH)
         src/gfx/gx2/pm4.cpp
         src/gfx/deko/dk_renderer.cpp
         src/gfx/deko/dk_textures.cpp
+        src/gfx/deko/dk_dump.cpp
         src/gfx/deko/shader_cache.cpp
         # Input
         src/input/input_mapper.cpp

@@ -33,6 +33,8 @@
 #include <deko3d.h>
 
 #include <array>
+#include <atomic>
+#include <vector>
 #include <string>
 #include <functional>
 #include <map>
@@ -79,6 +81,9 @@ public:
     void Shutdown();
 
     void SetLayoutProvider(std::function<CompositeLayout()> provider) { layout_provider_ = std::move(provider); }
+    /// Capture the next frame (draw log + render target images, dk_dump.cpp).
+    /// Any thread.
+    void RequestFrameDump() { dump_requested_ = true; }
     [[nodiscard]] const RendererStats& Stats() const { return stats_; }
 
     /// Bootstrap/testing helper: fill a scan image with a solid colour.
@@ -122,6 +127,11 @@ private:
     Surface* GetSurface(uint32_t guest_addr, uint32_t pitch, uint32_t height, uint32_t gx2_format, bool depth,
                         bool create = true);
     UploadAlloc Upload(uint32_t size, uint32_t align);
+    /// Copy guest [addr, addr + size) into the upload ring (alloc_size bytes,
+    /// zero-padded tail unspecified), reusing this frame's earlier copy of the
+    /// same range.
+    DkGpuAddr UploadGuest(uint32_t addr, uint32_t size, uint32_t alloc_size, uint32_t align);
+    std::unordered_map<uint64_t, DkGpuAddr> guest_uploads_;   // (addr << 32 | size) -> copy, this ring pass
     void BindTargets(const gx2::GpuState& state);
     void ApplyFixedFunction(const gx2::GpuState& state);
     struct TextureBindings {
@@ -229,6 +239,17 @@ private:
     bool debug_sync_ = false, gpu_failed_ = false;
     std::string debug_op_, debug_prev_op_, debug_textures_;
     void DebugSync();
+
+    // Frame capture (dk_dump.cpp).
+    std::atomic<bool> dump_requested_{false};
+    bool dump_active_ = false;
+    std::vector<Surface*> dump_surfaces_;
+    DkMemBlock dump_mem_ = nullptr;
+    std::string dump_dir_;
+    void NoteDumpTarget(Surface* s);
+    void DumpImage(const DkImage& image, DkImageFormat format, uint32_t w, uint32_t h, const char* name);
+    void DumpFrameBoundary();
+    [[nodiscard]] bool Describing() const { return debug_sync_ || dump_active_; }
 };
 
 } // namespace splatnx::gfx

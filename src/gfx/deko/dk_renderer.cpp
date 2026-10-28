@@ -62,6 +62,7 @@ DkRenderer::~DkRenderer() { Shutdown(); }
 // ---------------------------------------------------------------------------
 bool DkRenderer::Init(const std::string& shader_cache_path, const std::string& harvest_path) {
     {
+        dump_dir_ = harvest_path.substr(0, harvest_path.rfind('/')) + "/dump";
         const std::string flag = harvest_path.substr(0, harvest_path.rfind('/')) + "/gpu_debug";
         if (std::FILE* f = std::fopen(flag.c_str(), "rb")) {
             std::fclose(f);
@@ -146,7 +147,7 @@ void DkRenderer::Shutdown() {
     if (cmdbuf_) dkCmdBufDestroy(cmdbuf_);
     if (queue_) dkQueueDestroy(queue_);
     textures_.clear();
-    for (DkMemBlock m : {texture_mem_, descriptor_mem_, upload_mem_, cmd_mem_, surface_mem_, fb_mem_})
+    for (DkMemBlock m : {dump_mem_, texture_mem_, descriptor_mem_, upload_mem_, cmd_mem_, surface_mem_, fb_mem_})
         if (m) dkMemBlockDestroy(m);
     dkDeviceDestroy(device_);
     device_ = nullptr;
@@ -176,6 +177,7 @@ void DkRenderer::BeginFrameIfNeeded() {
     if (fence_pending_[frame_slot_]) dkFenceWait(&fences_[frame_slot_], -1);
     cmd_cursor_ = 0;
     upload_cursor_ = 0;
+    guest_uploads_.clear();
     dkCmdBufClear(cmdbuf_);
     CmdBufAddMem(this, cmdbuf_, kCmdChunk);
     BindDescriptorSets();
@@ -201,6 +203,7 @@ void DkRenderer::DebugSync() {
     dkCmdBufClear(cmdbuf_);
     cmd_cursor_ = 0;
     upload_cursor_ = 0;
+    guest_uploads_.clear();
     CmdBufAddMem(this, cmdbuf_, kCmdChunk);
     BindDescriptorSets();
     if (r != DkResult_Success || dkQueueIsInErrorState(queue_)) {
@@ -241,9 +244,22 @@ void DkRenderer::Flush() {
     dkCmdBufClear(cmdbuf_);
     cmd_cursor_ = 0;
     upload_cursor_ = 0;
+    guest_uploads_.clear();
     CmdBufAddMem(this, cmdbuf_, kCmdChunk);
     BindDescriptorSets();
     ++stats_.flushes;
+}
+
+DkGpuAddr DkRenderer::UploadGuest(uint32_t addr, uint32_t size, uint32_t alloc_size, uint32_t align) {
+    // Guest data the GPU reads in this frame cannot change before the frame
+    // ends (the game would race its own GPU), so one copy per range is enough.
+    const uint64_t key = (uint64_t(addr) << 32) | size;
+    if (auto it = guest_uploads_.find(key); it != guest_uploads_.end() && (it->second & (align - 1)) == 0)
+        return it->second;
+    const UploadAlloc a = Upload(alloc_size, std::max<uint32_t>(align, 16));
+    std::memcpy(a.cpu, os::Mem().Ptr<const uint8_t>(addr), size);
+    guest_uploads_[key] = a.gpu;
+    return a.gpu;
 }
 
 DkRenderer::UploadAlloc DkRenderer::Upload(uint32_t size, uint32_t align) {
@@ -340,10 +356,13 @@ void DkRenderer::ClearColor(const ColorBuffer& cb, const float rgba[4]) {
     targets_dirty_ = true;
     rt_written_ = true;
     ++stats_.clears;
-    if (debug_sync_) {
+    NoteDumpTarget(surf);
+    if (Describing()) {
         char buf[128];
-        std::snprintf(buf, sizeof(buf), "clear color %08x %ux%u", uint32_t(s.image), surf->width, surf->height);
+        std::snprintf(buf, sizeof(buf), "clear color %08x %ux%u fmt %d to %.3f %.3f %.3f %.3f", uint32_t(s.image),
+                      surf->width, surf->height, int(surf->format), rgba[0], rgba[1], rgba[2], rgba[3]);
         debug_op_ = buf;
+        if (dump_active_) SNX_INFO("dump", "%s", buf);
         DebugSync();
     }
 }
@@ -410,11 +429,13 @@ void DkRenderer::CopySurface(const gx2::Surface& src, uint32_t src_mip, uint32_t
         dkCmdBufBlitImage(cmdbuf_, &sv, &sr, &dv, &dr, DkBlitFlag_FilterLinear, 0);
     rt_written_ = true;
     targets_dirty_ = true;
-    if (debug_sync_) {
+    if (!depth) NoteDumpTarget(d);
+    if (Describing()) {
         char buf[160];
         std::snprintf(buf, sizeof(buf), "copy surface %08x %ux%u fmt %d -> %08x %ux%u fmt %d", uint32_t(src.image),
                       s->width, s->height, int(s->format), uint32_t(dst.image), d->width, d->height, int(d->format));
         debug_op_ = buf;
+        if (dump_active_) SNX_INFO("dump", "%s", buf);
         DebugSync();
     }
 }
@@ -433,6 +454,7 @@ void DkRenderer::FillScanBuffer(ScanTarget target, float r, float g, float b) {
 
 void DkRenderer::SwapScanBuffers() {
     BeginFrameIfNeeded();
+    DumpFrameBoundary();
     if (stats_.frames % 300 == 0 && stats_.draws) {
         size_t hits = 0;
         for (const auto& [key, found] : seen_shaders_) hits += found;
@@ -516,6 +538,7 @@ void DkRenderer::BindTargets(const GpuState& state) {
         if (!t.enabled) break;   // GX2 targets are contiguous from 0 in practice
         Surface* s = GetSurface(t.base, t.pitch, t.height, t.format, false);
         if (!s) break;
+        NoteDumpTarget(s);
         dkImageViewDefaults(&color_views[num_color], &s->image);
         color_ptrs[num_color] = &color_views[num_color];
         ++num_color;
@@ -720,9 +743,8 @@ void DkRenderer::BindStageResources(const GpuState& st, const ShaderMeta& m, DkS
         const auto res = block(i);
         const uint32_t size = std::min<uint32_t>(AlignUp(res[1], 16), DK_UNIFORM_BUF_MAX_SIZE);
         if (!res[0] || !size) continue;
-        const UploadAlloc a = Upload(size, DK_UNIFORM_BUF_ALIGNMENT);
-        std::memcpy(a.cpu, mem.Ptr<const uint8_t>(res[0]), std::min(size, res[1]));
-        dkCmdBufBindUniformBuffer(cmdbuf_, stage, uint32_t(binding), a.gpu, size);
+        const DkGpuAddr gpu = UploadGuest(res[0], std::min(size, res[1]), size, DK_UNIFORM_BUF_ALIGNMENT);
+        dkCmdBufBindUniformBuffer(cmdbuf_, stage, uint32_t(binding), gpu, size);
     }
 
     // Textures (PrepareTextures, before anything was bound for this draw).
@@ -778,9 +800,7 @@ bool DkRenderer::SetupVertexInput(const GpuState& st, std::span<const latte::Ver
         num_buffers = b + 1;
         // Raw copy: the shader byte-swaps per the fetch instruction.
         // NOTE(perf): per-draw re-upload; see BindStageResources.
-        const UploadAlloc u = Upload(size, 16);
-        std::memcpy(u.cpu, os::Mem().Ptr<const uint8_t>(addr), size);
-        dkCmdBufBindVtxBuffer(cmdbuf_, b, u.gpu, size);
+        dkCmdBufBindVtxBuffer(cmdbuf_, b, UploadGuest(addr, size, size, 16), size);
     }
     dkCmdBufBindVtxAttribState(cmdbuf_, states, num_attribs);
     dkCmdBufBindVtxBufferState(cmdbuf_, buffer_states, num_buffers);
@@ -832,6 +852,9 @@ void DkRenderer::Draw(const GpuState& st, const DrawCall& d, const FetchLayout* 
     NoteShader(false, ids.pixel, bool(ps), ids.ps_program, 0, ids.ps_input_key);
     if (!vs || !ps) {
         ++stats_.draws_skipped;
+        if (dump_active_)
+            SNX_INFO("dump", "skipped draw: VS %016llx %s, PS %016llx %s", (unsigned long long)ids.vertex,
+                     vs ? "ok" : "MISSING", (unsigned long long)ids.pixel, ps ? "ok" : "MISSING");
         return;
     }
     ++stats_.draws_resolved;
@@ -846,7 +869,7 @@ void DkRenderer::Draw(const GpuState& st, const DrawCall& d, const FetchLayout* 
     // Textures first: resolving them may upload, flush or reset the texture
     // pool, none of which may happen once this draw's state is bound.
     TextureBindings vs_tex, ps_tex;
-    if (debug_sync_) debug_textures_.clear();
+    if (Describing()) debug_textures_.clear();
     for (int attempt = 0; attempt < 2; ++attempt) {
         const uint32_t resets = texture_resets_;
         PrepareTextures(st, *vs.meta, vs_tex);
@@ -880,7 +903,7 @@ void DkRenderer::Draw(const GpuState& st, const DrawCall& d, const FetchLayout* 
 
     ++stats_.draws_issued;
     rt_written_ = true;
-    if (debug_sync_) {
+    if (Describing()) {
         const ColorTarget c0 = st.DecodeColorTarget(0);
         const DepthTarget db = st.DecodeDepthTarget();
         char buf[256];
@@ -891,6 +914,7 @@ void DkRenderer::Draw(const GpuState& st, const DrawCall& d, const FetchLayout* 
                       uint32_t(d.mode), d.count, d.instances, d.indexed ? "indexed" : "auto", c0.enabled ? c0.base : 0,
                       c0.pitch, c0.height, c0.format, db.enabled ? db.base : 0, db.pitch, db.height, db.format);
         debug_op_ = buf + debug_textures_;
+        if (dump_active_) SNX_INFO("dump", "%s", debug_op_.c_str());
     }
     if (!d.indexed) {
         dkCmdBufDraw(cmdbuf_, prim, d.count, d.instances, d.first_vertex, 0);
