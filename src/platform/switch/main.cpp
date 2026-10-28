@@ -236,6 +236,7 @@ void WatchdogMain(void*) {
         if (frames == last_frames && stall_reports < kWatchdogMaxStallReports) {
             ++stall_reports;
             hle::LogCallTraces();
+            os::LogGuestThreadStates();
         }
         last_frames = frames;
         last_calls = calls;

@@ -43,6 +43,11 @@ int RunMainThread(uint32_t entry_point, uint32_t stack_size, int argc, uint32_t 
 /// guest thread; null on pure host threads such as the audio renderer).
 GuestThread* CurrentThread();
 GuestCPU* CurrentCPU();
+
+/// Watchdog: one line per running guest thread with lr/r1/r3/r30/r31 and,
+/// when it holds an lwarx reservation, the polled address and its value
+/// (a thread spinning on a lock shows the lock word here).
+void LogGuestThreadStates();
 uint32_t CurrentThreadGuestAddr();
 
 /// Initialise a CPU state for a host-owned thread that calls into guest code

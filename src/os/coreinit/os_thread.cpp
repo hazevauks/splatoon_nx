@@ -9,6 +9,7 @@
 #include <switch.h>
 
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
@@ -142,6 +143,22 @@ uint32_t CurrentCoreId() {
 
 GuestThread* CurrentThread() { return tls_thread; }
 GuestCPU* CurrentCPU() { return tls_thread ? &tls_thread->cpu : nullptr; }
+
+void LogGuestThreadStates() {
+    std::lock_guard lock(g_threads_mutex);
+    for (const auto& [addr, t] : g_threads) {
+        if (!t->started || t->exited) continue;
+        const GuestCPU& c = t->cpu;   // racy snapshot of a running thread: diagnostics only
+        const uint32_t name_ptr = GuestStruct(t)->name;
+        const char* name = name_ptr && Mem().IsCommitted(name_ptr, 1) ? Mem().Ptr<const char>(name_ptr) : "";
+        char reserve[48] = "";
+        if (c.reserve_valid && Mem().IsCommitted(c.reserve_addr, 4))
+            std::snprintf(reserve, sizeof(reserve), " lwarx 0x%08x=%08x", c.reserve_addr,
+                          Mem().Read<uint32_t>(c.reserve_addr));
+        SNX_INFO("watchdog", "  cpu 0x%08x %-24.24s lr=%08x r1=%08x r3=%08x r30=%08x r31=%08x%s", addr, name, c.lr,
+                 c.r[1], c.r[3], c.r[30], c.r[31], reserve);
+    }
+}
 uint32_t CurrentThreadGuestAddr() { return tls_thread ? tls_thread->guest_addr : 0; }
 
 void PrepareCallbackCPU(GuestCPU& cpu, uint32_t stack_top) {

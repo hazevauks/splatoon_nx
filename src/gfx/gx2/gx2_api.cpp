@@ -46,11 +46,27 @@ Gx2Context& Ctx() {
     return c;
 }
 
+/// Display-list recording state of the calling thread. GX2 keeps the
+/// "current display list" per core, and Splatoon records lists on several
+/// cores at once (Prepare Thread + workers); one shared writer let one
+/// thread's commands land in another thread's list. A Cafe thread never
+/// changes core mid-list, so per thread is equivalent here.
+Writer& ListWriter() {
+    thread_local Writer w;
+    return w;
+}
+
 uint32_t F2U(float f) { return std::bit_cast<uint32_t>(f); }
 
-/// All HLE emitters run under the context lock.
+/// HLE emitters write into the calling thread's open display list (guest
+/// memory owned by that thread, no lock needed) or else into the shared ring
+/// under the context lock.
 template <typename Fn>
 void Emit(Fn&& fn) {
+    if (Writer& list = ListWriter(); list.InGuestList()) {
+        fn(list);
+        return;
+    }
     auto& c = Ctx();
     std::lock_guard lock(c.mutex);
     fn(c.writer);
@@ -662,33 +678,24 @@ SNX_HLE("gx2", GX2SetPrimitiveRestartIndex) {}   // TODO: VGT_MULTI_PRIM_IB_RESE
 // ===========================================================================
 // void GX2BeginDisplayListEx(void* list, uint32 bytes, BOOL profiling)
 SNX_HLE("gx2", GX2BeginDisplayListEx) {
-    auto& c = Ctx();
-    std::lock_guard lock(c.mutex);
-    c.writer.BeginGuestList(hle::ArgPtr<uint8_t>(cpu, 0), hle::ArgU32(cpu, 0), hle::ArgU32(cpu, 1));
+    ListWriter().BeginGuestList(hle::ArgPtr<uint8_t>(cpu, 0), hle::ArgU32(cpu, 0), hle::ArgU32(cpu, 1));
 }
 SNX_HLE("gx2", GX2BeginDisplayList) {
-    auto& c = Ctx();
-    std::lock_guard lock(c.mutex);
-    c.writer.BeginGuestList(hle::ArgPtr<uint8_t>(cpu, 0), hle::ArgU32(cpu, 0), hle::ArgU32(cpu, 1));
+    ListWriter().BeginGuestList(hle::ArgPtr<uint8_t>(cpu, 0), hle::ArgU32(cpu, 0), hle::ArgU32(cpu, 1));
 }
 
 // uint32 GX2EndDisplayList(void* list) -> bytes used
-SNX_HLE("gx2", GX2EndDisplayList) {
-    auto& c = Ctx();
-    std::lock_guard lock(c.mutex);
-    hle::Return(cpu, c.writer.EndGuestList());
-}
+SNX_HLE("gx2", GX2EndDisplayList) { hle::Return(cpu, ListWriter().EndGuestList()); }
 
 // BOOL GX2GetCurrentDisplayList(void** list, uint32* size)
 SNX_HLE("gx2", GX2GetCurrentDisplayList) {
-    auto& c = Ctx();
-    std::lock_guard lock(c.mutex);
-    if (!c.writer.InGuestList()) {
+    const Writer& list = ListWriter();
+    if (!list.InGuestList()) {
         hle::Return(cpu, 0);
         return;
     }
-    if (hle::ArgU32(cpu, 0)) Mem().Write<uint32_t>(hle::ArgU32(cpu, 0), c.writer.GuestListAddr());
-    if (hle::ArgU32(cpu, 1)) Mem().Write<uint32_t>(hle::ArgU32(cpu, 1), c.writer.GuestListSize());
+    if (hle::ArgU32(cpu, 0)) Mem().Write<uint32_t>(hle::ArgU32(cpu, 0), list.GuestListAddr());
+    if (hle::ArgU32(cpu, 1)) Mem().Write<uint32_t>(hle::ArgU32(cpu, 1), list.GuestListSize());
     hle::Return(cpu, 1);
 }
 
@@ -725,11 +732,13 @@ SNX_HLE("gx2", GX2PatchDisplayList) {
         program = Mem().Read<uint32_t>(shader + offsetof(VertexShader, program));
         size = Mem().Read<uint32_t>(shader + offsetof(VertexShader, size));
         break;
-    case 3:
+    case 5:
         program = Mem().Read<uint32_t>(shader + offsetof(PixelShader, program));
         size = Mem().Read<uint32_t>(shader + offsetof(PixelShader, size));
         break;
-    default: SNX_WARN("gx2", "GX2PatchDisplayList: unsupported shader type %u", type); return;
+    default:   // 3 = geometry copy shader, 4 = geometry shader: not translated yet
+        SNX_WARN("gx2", "GX2PatchDisplayList: unsupported patch type %u", type);
+        return;
     }
     NoteProgram(program, size);
     Mem().Write<uint32_t>(list + offset, program >> 8);
