@@ -94,6 +94,9 @@ public:
     // can never drift apart).
     static uint32_t EncodeColorInfo(uint32_t gx2_format, TileMode tile);
     static uint32_t EncodeSize(uint32_t pitch, uint32_t height);
+    /// DB_DEPTH_INFO FORMAT for a GX2 depth surface format, and back.
+    static uint32_t EncodeDepthFormat(uint32_t gx2_format);
+    static uint32_t DecodeDepthFormat(uint32_t db_format);
 
 private:
     std::vector<uint32_t> regs_;   // 64K dwords = full Latte register space

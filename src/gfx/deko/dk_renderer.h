@@ -100,7 +100,7 @@ private:
     bool CreateImage(DkImage& out, uint32_t w, uint32_t h, DkImageFormat fmt, uint32_t flags,
                      DkImageType type = DkImageType_2D, uint32_t depth = 1);
     bool CreatePlaceholderTextures();
-    Surface* GetSurface(uint32_t guest_addr, uint32_t width, uint32_t height, uint32_t gx2_format);
+    Surface* GetSurface(uint32_t guest_addr, uint32_t pitch, uint32_t height, uint32_t gx2_format, bool depth);
     UploadAlloc Upload(uint32_t size, uint32_t align);
     void BindTargets(const gx2::GpuState& state);
     void ApplyFixedFunction(const gx2::GpuState& state);

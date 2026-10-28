@@ -220,7 +220,7 @@ SNX_HLE("gx2", GX2SetDepthBuffer) {
     Emit([&](Writer& w) {
         w.SetContextReg(reg::DB_DEPTH_BASE, uint32_t(s.image) >> 8);
         w.SetContextReg(reg::DB_DEPTH_SIZE, GpuState::EncodeSize(pitch, s.height));
-        w.SetContextReg(reg::DB_DEPTH_INFO, uint32_t(s.format) == 0x81C ? 7u : 3u);
+        w.SetContextReg(reg::DB_DEPTH_INFO, GpuState::EncodeDepthFormat(s.format));
     });
 }
 
@@ -972,7 +972,8 @@ SNX_HLE("gx2", GX2CalcSurfaceSizeAndAlignment) {
     static std::atomic<uint64_t> total{0};
     const uint64_t bytes = uint64_t(s->image_size) + s->mipmap_size;
     const uint64_t sum = total.fetch_add(bytes) + bytes;
-    if (bytes >= 0x100000)
+    static std::atomic<uint32_t> logged{0};
+    if (bytes >= 0x100000 && logged.fetch_add(1) < 64)
         SNX_INFO("gx2", "surface %ux%ux%u fmt 0x%x tile %u mips %u -> %u + %u bytes (total %llu KiB, lr=0x%08x)",
                  uint32_t(s->width), uint32_t(s->height), uint32_t(s->depth), uint32_t(s->format),
                  uint32_t(s->tile_mode), uint32_t(s->mip_levels), uint32_t(s->image_size), uint32_t(s->mipmap_size),

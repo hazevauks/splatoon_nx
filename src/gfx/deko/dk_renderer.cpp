@@ -49,6 +49,8 @@ DkStencilOp StencilOp(uint32_t latte) { return DkStencilOp(int(latte & 7) + 1); 
 
 DkImageRect Rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h) { return DkImageRect{x, y, 0, w, h, 1}; }
 
+uint32_t Pitch(const gx2::Surface& s) { return s.pitch ? uint32_t(s.pitch) : uint32_t(s.width); }
+
 } // namespace
 
 DkRenderer::~DkRenderer() { Shutdown(); }
@@ -208,9 +210,25 @@ bool DkRenderer::CreateImage(DkImage& out, uint32_t w, uint32_t h, DkImageFormat
     return true;
 }
 
-DkRenderer::Surface* DkRenderer::GetSurface(uint32_t guest_addr, uint32_t width, uint32_t height, uint32_t gx2_format) {
+static DkImageFormat DepthImageFormat(uint32_t gx2_format) {
+    switch (gx2_format) {
+    case 0x005: return DkImageFormat_Z16;
+    case 0x80E: return DkImageFormat_ZF32;
+    case 0x811: case 0x81C: return DkImageFormat_ZF32_X24S8;
+    default: return DkImageFormat_Z24S8;
+    }
+}
+
+DkRenderer::Surface* DkRenderer::GetSurface(uint32_t guest_addr, uint32_t pitch, uint32_t height, uint32_t gx2_format,
+                                            bool depth) {
+    // One shape per guest surface whichever path asks for it: GX2 structs
+    // (clears, scan copies) and the CB/DB registers (draws) agree on the
+    // pitch, and on the height once rounded to the 8-row tile.
+    const uint32_t width = pitch;
+    height = AlignUp(height, 8);
     auto it = surfaces_.find(guest_addr);
-    const SurfaceFormatInfo fi = TranslateSurfaceFormat(gx2_format);
+    SurfaceFormatInfo fi = TranslateSurfaceFormat(gx2_format);
+    if (depth) fi.dk = DepthImageFormat(gx2_format);
     if (fi.dk == DkImageFormat_None) {
         SNX_WARN("gfx", "unsupported surface format 0x%03x", gx2_format);
         return nullptr;
@@ -220,6 +238,8 @@ DkRenderer::Surface* DkRenderer::GetSurface(uint32_t guest_addr, uint32_t width,
         if (s->width == width && s->height == height && s->format == fi.dk) return s;
         // Same memory reused with a different shape: leak the old image (bump
         // allocator) and create a new one. TODO: real allocator / aliasing.
+        SNX_INFO("gfx", "surface %08x reshaped: %ux%u fmt %d -> %ux%u fmt %d", guest_addr, s->width, s->height,
+                 int(s->format), width, height, int(fi.dk));
     }
     auto s = std::make_unique<Surface>();
     const uint32_t flags = DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine | DkImageFlags_HwCompression;
@@ -238,7 +258,7 @@ DkRenderer::Surface* DkRenderer::GetSurface(uint32_t guest_addr, uint32_t width,
 void DkRenderer::ClearColor(const ColorBuffer& cb, const float rgba[4]) {
     BeginFrameIfNeeded();
     const auto& s = cb.surface;
-    Surface* surf = GetSurface(s.image, s.width, s.height, s.format);
+    Surface* surf = GetSurface(s.image, Pitch(s), s.height, s.format, false);
     if (!surf) return;
     DkImageView view;
     dkImageViewDefaults(&view, &surf->image);
@@ -253,7 +273,7 @@ void DkRenderer::ClearColor(const ColorBuffer& cb, const float rgba[4]) {
 void DkRenderer::ClearDepthStencil(const DepthBuffer& db, uint32_t flags, float depth, uint8_t stencil) {
     BeginFrameIfNeeded();
     const auto& s = db.surface;
-    Surface* surf = GetSurface(s.image, s.width, s.height, s.format);
+    Surface* surf = GetSurface(s.image, Pitch(s), s.height, s.format, true);
     if (!surf) return;
     DkImageView view;
     dkImageViewDefaults(&view, &surf->image);
@@ -268,13 +288,14 @@ void DkRenderer::ClearDepthStencil(const DepthBuffer& db, uint32_t flags, float 
 void DkRenderer::CopyToScanBuffer(const ColorBuffer& cb, ScanTarget target) {
     BeginFrameIfNeeded();
     const auto& s = cb.surface;
-    Surface* surf = GetSurface(s.image, s.width, s.height, s.format);
+    Surface* surf = GetSurface(s.image, Pitch(s), s.height, s.format, false);
     if (!surf) return;
     const bool tv = target == ScanTarget::TV;
     DkImageView src, dst;
     dkImageViewDefaults(&src, &surf->image);
     dkImageViewDefaults(&dst, tv ? &tv_image_ : &drc_image_);
-    const DkImageRect src_rect = Rect(0, 0, surf->width, surf->height);
+    // Visible part only: the image is pitch wide and tile-aligned in height.
+    const DkImageRect src_rect = Rect(0, 0, std::min<uint32_t>(s.width, surf->width), std::min<uint32_t>(s.height, surf->height));
     const DkImageRect dst_rect = tv ? Rect(0, 0, kTvWidth, kTvHeight) : Rect(0, 0, kDrcWidth, kDrcHeight);
     // Same row order as scan-out (upper-left origin device).
     dkCmdBufBlitImage(cmdbuf_, &src, &src_rect, &dst, &dst_rect, DkBlitFlag_FilterLinear, 0);
@@ -374,7 +395,7 @@ void DkRenderer::BindTargets(const GpuState& state) {
     for (uint32_t i = 0; i < 8; ++i) {
         const ColorTarget t = state.DecodeColorTarget(i);
         if (!t.enabled) break;   // GX2 targets are contiguous from 0 in practice
-        Surface* s = GetSurface(t.base, t.pitch, t.height, t.format);
+        Surface* s = GetSurface(t.base, t.pitch, t.height, t.format, false);
         if (!s) break;
         dkImageViewDefaults(&color_views[num_color], &s->image);
         color_ptrs[num_color] = &color_views[num_color];
@@ -384,8 +405,7 @@ void DkRenderer::BindTargets(const GpuState& state) {
     const DkImageView* depth_ptr = nullptr;
     const DepthTarget d = state.DecodeDepthTarget();
     if (d.enabled) {
-        const uint32_t gx2_fmt = d.format == 7 ? 0x81C : 0x011;
-        if (Surface* s = GetSurface(d.base, d.pitch, d.height, gx2_fmt)) {
+        if (Surface* s = GetSurface(d.base, d.pitch, d.height, d.format, true)) {
             dkImageViewDefaults(&depth_view, &s->image);
             depth_ptr = &depth_view;
         }

@@ -48,6 +48,29 @@ uint32_t GpuState::EncodeSize(uint32_t pitch, uint32_t height) {
     return (pitch_tile_max & 0x3FF) | ((slice_tile_max & 0xFFFFF) << 10);
 }
 
+// DB FORMAT: 1 DEPTH_16, 3 DEPTH_8_24, 5 DEPTH_8_24_FLOAT, 6 DEPTH_32_FLOAT,
+// 7 DEPTH_X24_8_32_FLOAT; GX2: UNORM_D16, UNORM_D24_S8, FLOAT_D24_S8,
+// FLOAT_D32, FLOAT_D32_UINT_S8_X24.
+uint32_t GpuState::EncodeDepthFormat(uint32_t gx2_format) {
+    switch (gx2_format) {
+    case 0x005: return 1;
+    case 0x811: return 5;
+    case 0x80E: return 6;
+    case 0x81C: return 7;
+    default: return 3;
+    }
+}
+
+uint32_t GpuState::DecodeDepthFormat(uint32_t db_format) {
+    switch (db_format) {
+    case 1: return 0x005;
+    case 5: return 0x811;
+    case 6: return 0x80E;
+    case 7: return 0x81C;
+    default: return 0x011;
+    }
+}
+
 ColorTarget GpuState::DecodeColorTarget(uint32_t index) const {
     ColorTarget t;
     const uint32_t base = Reg(reg::CB_COLOR0_BASE + index);
@@ -70,7 +93,7 @@ DepthTarget GpuState::DecodeDepthTarget() const {
     t.base = base << 8;
     t.pitch = ((size & 0x3FF) + 1) * 8;
     t.height = (((size >> 10) & 0xFFFFF) + 1) * 64 / t.pitch;
-    t.format = info & 0x7;   // DB FORMAT: 1 D16, 3 D24S8, 5 X8D24F, 6 D32F, 7 D32F_X24S8 (GX2 maps these)
+    t.format = DecodeDepthFormat(info & 0x7);   // GX2 surface format
     t.enabled = base != 0 && (Reg(reg::DB_DEPTH_CONTROL) & 0x7) != 0;
     return t;
 }
