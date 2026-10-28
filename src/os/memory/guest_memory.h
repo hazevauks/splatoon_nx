@@ -40,6 +40,8 @@ public:
 
     [[nodiscard]] uint8_t* Base() const { return base_; }
     [[nodiscard]] bool IsCommitted(uint32_t addr, uint32_t size) const;
+    /// End (exclusive) of the committed mapping holding `addr`, or 0.
+    [[nodiscard]] uint64_t CommittedEnd(uint32_t addr) const;
 
     /// Host pointer for a guest address (no checks; 0 maps to nullptr).
     template <typename T = uint8_t>

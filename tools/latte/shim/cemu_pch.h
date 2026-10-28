@@ -114,3 +114,12 @@ template <typename T1, typename T2>
 constexpr bool HAS_FLAG(T1 flags, T2 test_flag) { return (flags & (T1)test_flag) == (T1)test_flag; }
 
 #include "Common/enumFlags.h"
+
+// MSVC names AddrLib uses (Cemu's platform headers provide them elsewhere).
+using DWORD = uint32_t;
+inline unsigned char splatnx_BitScanReverse(DWORD* index, uint32_t mask) {
+    if (!mask) return 0;
+    *index = 31u - uint32_t(__builtin_clz(mask));
+    return 1;
+}
+#define _BitScanReverse splatnx_BitScanReverse

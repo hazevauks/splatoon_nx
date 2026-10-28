@@ -81,9 +81,9 @@ add_library(splatnx_loader STATIC
     src/loader/rpx.cpp)
 target_link_libraries(splatnx_loader PUBLIC splatnx_common PRIVATE ZLIB::ZLIB splatnx_warnings)
 
-# Cemu's Latte shader code (third_party/cemu_latte, MPL-2.0) that both the
-# offline translator and the runtime need: fetch-shader parsing, the PS input
-# table and the shader identity hashes. Compiled against the MIT shims in
+# Cemu's Latte code (third_party/cemu_latte, MPL-2.0) that both the offline
+# translator and the runtime need: fetch-shader parsing, the PS input table,
+# the shader identity hashes and AddrLib (texture detiling). Compiled against the MIT shims in
 # tools/latte/shim (force-included stand-in for Cemu's precompiled header).
 # Consumers define the Cemu globals (LatteGPUState, g_renderer) themselves.
 set(CEMU_LATTE_DIR ${CMAKE_SOURCE_DIR}/third_party/cemu_latte/src)
@@ -98,7 +98,10 @@ add_library(splatnx_cemu_latte STATIC
     ${CEMU_LATTE_DIR}/glue/LatteShaderGlue.cpp
     ${CEMU_LATTE_DIR}/glue/LatteShaderHash.cpp
     ${CEMU_LATTE_DIR}/glue/GX2FetchShaderGen.cpp
-    ${CEMU_LATTE_DIR}/glue/GX2TextureRegs.cpp)
+    ${CEMU_LATTE_DIR}/glue/GX2TextureRegs.cpp
+    ${CEMU_LATTE_DIR}/Cafe/HW/Latte/LatteAddrLib/LatteAddrLib.cpp
+    ${CEMU_LATTE_DIR}/Cafe/HW/Latte/LatteAddrLib/LatteAddrLib_Coord.cpp
+    ${CEMU_LATTE_DIR}/glue/LatteTextureDetile.cpp)
 splatnx_use_cemu_latte(splatnx_cemu_latte)
 
 # -----------------------------------------------------------------------------
@@ -125,6 +128,7 @@ if(SPLATNX_SWITCH)
         src/gfx/gx2/gx2_formats.cpp
         src/gfx/gx2/pm4.cpp
         src/gfx/deko/dk_renderer.cpp
+        src/gfx/deko/dk_textures.cpp
         src/gfx/deko/shader_cache.cpp
         # Input
         src/input/input_mapper.cpp
@@ -137,7 +141,7 @@ if(SPLATNX_SWITCH)
 
     # Bridge to Cemu's shader identity (src/gfx/latte): built with Cemu's
     # headers, exposes plain types to the rest of the runtime.
-    add_library(splatnx_latte_bridge STATIC src/gfx/latte/shader_identity.cpp)
+    add_library(splatnx_latte_bridge STATIC src/gfx/latte/shader_identity.cpp src/gfx/latte/texture_info.cpp)
     splatnx_use_cemu_latte(splatnx_latte_bridge)
     target_link_libraries(splatnx_latte_bridge PUBLIC splatnx_cemu_latte)
 

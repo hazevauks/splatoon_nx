@@ -15,14 +15,19 @@
 // uniforms, viewport helpers), GX2 uniform blocks as raw uniform buffers, and
 // vertex attributes fetched as raw integers that the shader byte-swaps.
 //
+// Textures come from the SQ_TEX_RESOURCE/SAMPLER registers at draw time:
+// guest memory detiled once into a texture pool (dk_textures.cpp), or the
+// render target image when the game samples what it rendered.
+//
 // What is still bring-up level (see docs/architecture.md, "GPU roadmap"):
-//   textures (1x1 placeholders until detiling), surface allocator (bump only),
+//   texture pool (bump, flushed whole when full), surface allocator (bump only),
 //   vertex/uniform buffer caching (re-uploaded per draw), rects, MSAA,
 //   stream-out.
 #pragma once
 
 #include "gfx/deko/shader_cache.h"
 #include "gfx/latte/shader_identity.h"
+#include "gfx/latte/texture_info.h"
 #include "gfx/gx2/gx2_state.h"
 
 #include <deko3d.h>
@@ -57,6 +62,7 @@ struct RendererStats {
     uint32_t draws_resolved = 0, vs_misses = 0, ps_misses = 0;
     uint32_t draws_issued = 0;   // actually sent to the GPU
     uint32_t flushes = 0;        // mid-frame submissions (FlushIfLow)
+    uint32_t textures = 0, texture_uploads = 0, texture_mib = 0, rt_textures = 0, texture_failures = 0;
 };
 
 class DkRenderer final : public gx2::GpuBackend {
@@ -103,6 +109,9 @@ private:
     /// Submit what is recorded so far and wait for the GPU when the frame's
     /// command memory or upload ring is running low (before a draw).
     void FlushIfLow();
+    /// Submit what is recorded so far, wait for the GPU and start over in
+    /// this frame's memory. Only between draws: state is re-bound per draw.
+    void Flush();
     void BindDescriptorSets();
     bool CreateImage(DkImage& out, uint32_t w, uint32_t h, DkImageFormat fmt, uint32_t flags,
                      DkImageType type = DkImageType_2D, uint32_t depth = 1);
@@ -111,7 +120,36 @@ private:
     UploadAlloc Upload(uint32_t size, uint32_t align);
     void BindTargets(const gx2::GpuState& state);
     void ApplyFixedFunction(const gx2::GpuState& state);
-    void BindStageResources(const gx2::GpuState& state, const ShaderMeta& meta, DkStage stage);
+    struct TextureBindings {
+        DkResHandle handles[DK_NUM_TEXTURE_BINDINGS];
+        uint32_t count = 0;
+    };
+    void BindStageResources(const gx2::GpuState& state, const ShaderMeta& meta, DkStage stage,
+                            const TextureBindings& textures);
+
+    // --- Textures (dk_textures.cpp) ------------------------------------------
+    struct Texture {
+        latte::TextureInfo info;   // memory identity (view fields unused)
+        DkImage image{};
+        DkImageType type = DkImageType_2D;
+        DkImageFormat format = DkImageFormat_None;
+        uint8_t expand = 0;        // packed 16-bit format expanded to RGBA8 on upload (GX2 format)
+        uint64_t data_hash = 0;    // of level 0 in guest memory, for invalidations
+        bool dirty = false;
+    };
+    bool CreateTextureHeaps();
+    /// Image + sampler handles for every texture the stage's shader samples.
+    /// May record uploads (and flush): call before binding anything for a draw.
+    void PrepareTextures(const gx2::GpuState& state, const ShaderMeta& meta, TextureBindings& out);
+    DkResHandle ResolveTexture(const gx2::GpuState& state, bool vertex, const ShaderMeta::Texture& t);
+    uint32_t ResolveSampler(const gx2::GpuState& state, bool vertex, const ShaderMeta::Texture& t);
+    Texture* GetTexture(const latte::TextureInfo& info);
+    bool UploadTexture(Texture& tex);
+    Surface* FindRenderTarget(const latte::TextureInfo& info);
+    uint32_t ImageDescriptor(const DkImage* image, DkImageType type, const latte::TextureInfo& view,
+                             DkImageFormat format_override);
+    void ResetTextures();
+    void InvalidateTextures(uint32_t addr, uint32_t size);
     bool SetupVertexInput(const gx2::GpuState& state, std::span<const latte::VertexAttrib> attribs,
                           const ShaderMeta& vs);
 
@@ -156,7 +194,21 @@ private:
     enum Placeholder : uint32_t { kTex1D, kTex2D, kTex3D, kTexCubeArray, kTex2DArray, kTexDepth2D, kTexDepth2DArray,
                                   kNumPlaceholders };
     std::array<DkImage, kNumPlaceholders> placeholders_{};
-    DkMemBlock descriptor_mem_ = nullptr;   // image descriptors, then 2 samplers (plain, depth compare)
+    // Descriptor heap: image descriptors (placeholders first), then samplers
+    // (0 plain, 1 depth compare, then the game's).
+    static constexpr uint32_t kMaxImageDescriptors = 16384, kMaxSamplerDescriptors = 2048;
+    DkMemBlock descriptor_mem_ = nullptr;
+    uint32_t next_image_descriptor_ = kNumPlaceholders, next_sampler_descriptor_ = 2;
+    bool descriptors_written_ = false;   // since the last descriptor cache invalidation
+    bool texture_uploads_pending_ = false;
+    bool rt_written_ = false;            // render targets drawn since the last texture barrier
+    uint32_t texture_resets_ = 0;        // ResetTextures count (handles resolved before one are stale)
+
+    DkMemBlock texture_mem_ = nullptr;   // detiled guest textures (bump allocated)
+    uint32_t texture_used_ = 0, texture_size_ = 0;
+    std::unordered_map<uint64_t, std::unique_ptr<Texture>> textures_;   // memory identity hash
+    std::unordered_map<uint64_t, uint32_t> image_descriptors_;          // view hash -> descriptor
+    std::unordered_map<uint64_t, uint32_t> sampler_descriptors_;        // sampler words hash -> descriptor
     std::function<CompositeLayout()> layout_provider_;
     RendererStats stats_;
 };

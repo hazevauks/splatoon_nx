@@ -16,6 +16,7 @@
 #include "os/memory/guest_memory.h"
 
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <bit>
 #include <cstring>
@@ -649,27 +650,33 @@ SNX_HLE("gx2", GX2InitTextureRegs) {
     if (const uint32_t tex = hle::ArgU32(cpu, 0)) gfx::latte::InitTextureRegs(Mem().Ptr<uint8_t>(tex));
 }
 
-// --- Sampler word encoding (SQ_TEX_SAMPLER_WORD0..2) ---------------------------
+// --- Sampler words (SQ_TEX_SAMPLER_WORD0..2) -----------------------------------
+// The draw path reads these registers as GX2 builds them (field layout:
+// Cemu's LatteReg.h; defaults and rounding as GX2/Cemu's GX2_Texture.cpp).
 // WORD0: [2:0] CLAMP_X [5:3] CLAMP_Y [8:6] CLAMP_Z [11:9] XY_MAG_FILTER
 //        [14:12] XY_MIN_FILTER [16:15] Z_FILTER [18:17] MIP_FILTER
-//        [23:22] BORDER_COLOR_TYPE [28:26] DEPTH_COMPARE_FUNCTION     (verify)
-// WORD1: [9:0] MIN_LOD [19:10] MAX_LOD [31:20] LOD_BIAS (fixed point, 6 frac bits)
+//        [21:19] MAX_ANISO_RATIO [23:22] BORDER_COLOR_TYPE [25] TEX_ARRAY_OVERRIDE
+//        [28:26] DEPTH_COMPARE_FUNCTION
+// WORD1: [9:0] MIN_LOD [19:10] MAX_LOD [31:20] LOD_BIAS (signed, 6 fraction bits)
+// WORD2: [31] TYPE
 namespace {
 void PatchWord(Sampler* s, int word, uint32_t shift, uint32_t bits, uint32_t value) {
+    if (!s) return;
     const uint32_t mask = ((1u << bits) - 1) << shift;
     s->regs[word] = (uint32_t(s->regs[word]) & ~mask) | ((value << shift) & mask);
 }
-uint32_t LodFixed(float lod) { return uint32_t(std::clamp(lod, 0.0f, 15.99f) * 64.0f) & 0x3FF; }
 } // namespace
 
 // void GX2InitSampler(GX2Sampler*, GX2TexClampMode, GX2TexXYFilterMode)
 SNX_HLE("gx2", GX2InitSampler) {
     auto* s = hle::ArgPtr<Sampler>(cpu, 0);
     if (!s) return;
-    const uint32_t clamp = hle::ArgU32(cpu, 1) & 7, filter = hle::ArgU32(cpu, 2) & 1;
-    s->regs[0] = clamp | (clamp << 3) | (clamp << 6) | (filter << 9) | (filter << 12) | (filter << 17);
-    s->regs[1] = LodFixed(0.0f) | (LodFixed(14.0f) << 10);
-    s->regs[2] = 0;
+    const uint32_t clamp = hle::ArgU32(cpu, 1) & 7, filter = hle::ArgU32(cpu, 2) & 7;
+    // Z and mip filters POINT, TEX_ARRAY_OVERRIDE; LOD 0..MAX; sampler TYPE 1.
+    s->regs[0] = clamp | (clamp << 3) | (clamp << 6) | (filter << 9) | (filter << 12) | (1u << 15) | (1u << 17) |
+                 (1u << 25);
+    s->regs[1] = 0x3FFu << 10;
+    s->regs[2] = 1u << 31;
 }
 SNX_HLE("gx2", GX2InitSamplerClamping) {
     auto* s = hle::ArgPtr<Sampler>(cpu, 0);
@@ -677,10 +684,18 @@ SNX_HLE("gx2", GX2InitSamplerClamping) {
     PatchWord(s, 0, 3, 3, hle::ArgU32(cpu, 2));
     PatchWord(s, 0, 6, 3, hle::ArgU32(cpu, 3));
 }
+// void GX2InitSamplerXYFilter(GX2Sampler*, mag, min, GX2TexAnisoRatio)
 SNX_HLE("gx2", GX2InitSamplerXYFilter) {
     auto* s = hle::ArgPtr<Sampler>(cpu, 0);
-    PatchWord(s, 0, 9, 3, hle::ArgU32(cpu, 1));    // mag
-    PatchWord(s, 0, 12, 3, hle::ArgU32(cpu, 2));   // min
+    uint32_t mag = hle::ArgU32(cpu, 1) & 7, min = hle::ArgU32(cpu, 2) & 7;
+    const uint32_t aniso = hle::ArgU32(cpu, 3) & 7;
+    if (aniso) {   // POINT/BILINEAR -> ANISO_POINT/ANISO_BILINEAR
+        mag = mag == 0 ? 4 : 5;
+        min = min == 0 ? 4 : 5;
+    }
+    PatchWord(s, 0, 9, 3, mag);
+    PatchWord(s, 0, 12, 3, min);
+    PatchWord(s, 0, 19, 3, aniso);
 }
 SNX_HLE("gx2", GX2InitSamplerZMFilter) {
     auto* s = hle::ArgPtr<Sampler>(cpu, 0);
@@ -692,9 +707,11 @@ SNX_HLE("gx2", GX2InitSamplerDepthCompare) { PatchWord(hle::ArgPtr<Sampler>(cpu,
 // void GX2InitSamplerLOD(GX2Sampler*, float minLod, float maxLod, float lodBias)
 SNX_HLE("gx2", GX2InitSamplerLOD) {
     auto* s = hle::ArgPtr<Sampler>(cpu, 0);
-    PatchWord(s, 1, 0, 10, LodFixed(hle::ArgF32(cpu, 0)));
-    PatchWord(s, 1, 10, 10, LodFixed(hle::ArgF32(cpu, 1)));
-    PatchWord(s, 1, 20, 12, uint32_t(int32_t(hle::ArgF32(cpu, 2) * 64.0f)) & 0xFFF);
+    const float min_lod = std::max(hle::ArgF32(cpu, 0), 0.0f), max_lod = std::min(hle::ArgF32(cpu, 1), 16.0f);
+    const auto fixed = [](float v) { return int32_t(std::floor(v * 64.0f)); };
+    PatchWord(s, 1, 0, 10, uint32_t(std::clamp(fixed(min_lod), 0, 1023)));
+    PatchWord(s, 1, 10, 10, uint32_t(std::clamp(fixed(max_lod), 0, 1023)));
+    PatchWord(s, 1, 20, 12, uint32_t(std::clamp(fixed(hle::ArgF32(cpu, 2)), -2048, 2047)) & 0xFFF);
 }
 
 // ===========================================================================

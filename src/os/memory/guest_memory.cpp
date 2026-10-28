@@ -95,6 +95,14 @@ bool GuestMemory::IsCommitted(uint32_t addr, uint32_t size) const {
     return false;
 }
 
+uint64_t GuestMemory::CommittedEnd(uint32_t addr) const {
+    for (int i = 0; i < mapping_count_; ++i) {
+        const Mapping& m = mappings_[i];
+        if (addr >= m.guest_base && uint64_t(addr) < uint64_t(m.guest_base) + m.size) return uint64_t(m.guest_base) + m.size;
+    }
+    return 0;
+}
+
 uint32_t GuestMemory::RuntimeAlloc(uint32_t size, uint32_t align) {
     static std::mutex mutex;   // heaps/threads may be created from any guest thread
     std::lock_guard lock(mutex);

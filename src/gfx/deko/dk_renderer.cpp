@@ -123,7 +123,7 @@ bool DkRenderer::Init(const std::string& shader_cache_path, const std::string& h
     shaders_ = std::make_unique<ShaderCache>(device_, kShaderArenaSize);
     shaders_->Load(shader_cache_path);
     shaders_->SetHarvestDir(harvest_path);
-    if (!CreatePlaceholderTextures()) SNX_ERROR("gfx", "placeholder textures failed");
+    if (!CreateTextureHeaps() || !CreatePlaceholderTextures()) SNX_ERROR("gfx", "texture heaps failed");
 
     SNX_INFO("gfx", "deko3d ready: fb %ux%u, surface pool %u MiB", kFbWidth, kFbHeight, kSurfacePoolSize >> 20);
     return device_ && queue_ && swapchain_ && cmdbuf_ && surface_mem_;
@@ -137,7 +137,8 @@ void DkRenderer::Shutdown() {
     if (swapchain_) dkSwapchainDestroy(swapchain_);
     if (cmdbuf_) dkCmdBufDestroy(cmdbuf_);
     if (queue_) dkQueueDestroy(queue_);
-    for (DkMemBlock m : {descriptor_mem_, upload_mem_, cmd_mem_, surface_mem_, fb_mem_})
+    textures_.clear();
+    for (DkMemBlock m : {texture_mem_, descriptor_mem_, upload_mem_, cmd_mem_, surface_mem_, fb_mem_})
         if (m) dkMemBlockDestroy(m);
     dkDeviceDestroy(device_);
     device_ = nullptr;
@@ -177,14 +178,19 @@ void DkRenderer::BeginFrameIfNeeded() {
 void DkRenderer::BindDescriptorSets() {
     if (!descriptor_mem_) return;
     const DkGpuAddr set = dkMemBlockGetGpuAddr(descriptor_mem_);
-    dkCmdBufBindImageDescriptorSet(cmdbuf_, set, kNumPlaceholders);
-    dkCmdBufBindSamplerDescriptorSet(cmdbuf_, set + kNumPlaceholders * sizeof(DkImageDescriptor), 2);
+    dkCmdBufBindImageDescriptorSet(cmdbuf_, set, kMaxImageDescriptors);
+    dkCmdBufBindSamplerDescriptorSet(cmdbuf_, set + kMaxImageDescriptors * sizeof(DkImageDescriptor),
+                                     kMaxSamplerDescriptors);
 }
 
 void DkRenderer::FlushIfLow() {
     if (cmd_cursor_ + kCmdHeadroom <= cmd_size_ / 2 && upload_cursor_ + kUploadHeadroom <= upload_size_ / 2) return;
-    // Busy frame: run what is recorded, then reuse this frame's memory. Draws
-    // re-bind all their state, so nothing has to be replayed.
+    Flush();
+}
+
+void DkRenderer::Flush() {
+    // Run what is recorded, then reuse this frame's memory. Draws re-bind all
+    // their state, so nothing has to be replayed.
     dkQueueSubmitCommands(queue_, dkCmdBufFinishList(cmdbuf_));
     dkQueueWaitIdle(queue_);
     dkCmdBufClear(cmdbuf_);
@@ -286,6 +292,7 @@ void DkRenderer::ClearColor(const ColorBuffer& cb, const float rgba[4]) {
     dkCmdBufSetScissors(cmdbuf_, 0, &full, 1);
     dkCmdBufClearColorFloat(cmdbuf_, 0, DkColorMask_RGBA, rgba[0], rgba[1], rgba[2], rgba[3]);
     targets_dirty_ = true;
+    rt_written_ = true;
     ++stats_.clears;
 }
 
@@ -301,6 +308,7 @@ void DkRenderer::ClearDepthStencil(const DepthBuffer& db, uint32_t flags, float 
     dkCmdBufSetScissors(cmdbuf_, 0, &full, 1);
     dkCmdBufClearDepthStencil(cmdbuf_, flags & kClearDepth, depth, (flags & kClearStencil) ? 0xFF : 0, stencil);
     targets_dirty_ = true;
+    rt_written_ = true;
     ++stats_.clears;
 }
 
@@ -341,6 +349,9 @@ void DkRenderer::SwapScanBuffers() {
         SNX_INFO("shader", "frame %u: %zu/%zu distinct shaders in cache; draws %u resolved, %u issued, %u VS / %u PS misses, %u flushes",
                  stats_.frames, hits, seen_shaders_.size(), stats_.draws_resolved, stats_.draws_issued, stats_.vs_misses,
                  stats_.ps_misses, stats_.flushes);
+        SNX_INFO("gfx", "textures: %u cached (%u MiB), %u uploads, %u render target reads, %u placeholders",
+                 stats_.textures, stats_.texture_mib, stats_.texture_uploads, stats_.rt_textures,
+                 stats_.texture_failures);
     }
     const CompositeLayout layout = layout_provider_ ? layout_provider_() : CompositeLayout{};
     const int slot = dkQueueAcquireImage(queue_, swapchain_);
@@ -397,11 +408,9 @@ void DkRenderer::SwapScanBuffers() {
 }
 
 void DkRenderer::Invalidate(uint32_t mode, uint32_t addr, uint32_t size) {
-    // TODO: texture cache + static vertex/uniform buffer cache keyed on guest
-    // ranges; GX2Invalidate is the signal that CPU-written data changed.
-    (void)mode;
-    (void)addr;
-    (void)size;
+    // GX2Invalidate is the signal that CPU-written data changed. Vertex and
+    // uniform data is re-uploaded per draw anyway (TODO: cache those too).
+    if (mode & kInvalidateTexture) InvalidateTextures(addr, size);
 }
 
 // ---------------------------------------------------------------------------
@@ -517,10 +526,9 @@ bool DkRenderer::CreatePlaceholderTextures() {
         {DkImageType_2DArray, DkImageFormat_RGBA8_Unorm, 1}, {DkImageType_2D, DkImageFormat_ZF32, 1},
         {DkImageType_2DArray, DkImageFormat_ZF32, 1},
     };
-    descriptor_mem_ = MakeMemBlock(device_, DK_MEMBLOCK_ALIGNMENT, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
     if (!descriptor_mem_) return false;
     auto* images = static_cast<DkImageDescriptor*>(dkMemBlockGetCpuAddr(descriptor_mem_));
-    auto* samplers = reinterpret_cast<DkSamplerDescriptor*>(images + kNumPlaceholders);
+    auto* samplers = reinterpret_cast<DkSamplerDescriptor*>(images + kMaxImageDescriptors);
 
     // The copies go out with the first frame. Texels: opaque white, and depth
     // 1.0 so shadow compares pass.
@@ -551,7 +559,8 @@ bool DkRenderer::CreatePlaceholderTextures() {
     return true;
 }
 
-void DkRenderer::BindStageResources(const GpuState& st, const ShaderMeta& m, DkStage stage) {
+void DkRenderer::BindStageResources(const GpuState& st, const ShaderMeta& m, DkStage stage,
+                                    const TextureBindings& textures) {
     auto& mem = os::Mem();
     const bool vertex = m.stage == ShaderStage::Vertex;
     const uint32_t res_base = vertex ? kResVsBase : kResPsBase;
@@ -612,24 +621,8 @@ void DkRenderer::BindStageResources(const GpuState& st, const ShaderMeta& m, DkS
         dkCmdBufBindUniformBuffer(cmdbuf_, stage, uint32_t(binding), a.gpu, size);
     }
 
-    // Textures: placeholders of the declared sampler type until the texture
-    // cache exists (Cemu E_DIM: 0 1D, 1 2D, 2 3D, 3 cube (array), 5 2D array).
-    DkResHandle handles[DK_NUM_TEXTURE_BINDINGS];
-    uint32_t count = 0;
-    for (const auto& t : m.textures) {
-        if (t.binding < 0 || t.binding >= int(DK_NUM_TEXTURE_BINDINGS)) continue;
-        while (count <= uint32_t(t.binding)) handles[count++] = dkMakeTextureHandle(kTex2D, 0);
-        uint32_t image = kTex2D;
-        switch (t.dim) {
-        case 0: image = kTex1D; break;
-        case 2: image = kTex3D; break;
-        case 3: image = kTexCubeArray; break;
-        case 5: case 7: image = t.depth_compare ? kTexDepth2DArray : kTex2DArray; break;
-        default: image = t.depth_compare ? kTexDepth2D : kTex2D; break;
-        }
-        handles[t.binding] = dkMakeTextureHandle(image, t.depth_compare ? 1 : 0);
-    }
-    if (count) dkCmdBufBindTextures(cmdbuf_, stage, 0, handles, count);
+    // Textures (PrepareTextures, before anything was bound for this draw).
+    if (textures.count) dkCmdBufBindTextures(cmdbuf_, stage, 0, textures.handles, textures.count);
 }
 
 bool DkRenderer::SetupVertexInput(const GpuState& st, std::span<const latte::VertexAttrib> attribs, const ShaderMeta& vs) {
@@ -745,18 +738,38 @@ void DkRenderer::Draw(const GpuState& st, const DrawCall& d, const FetchLayout* 
         return;
     }
 
+    // Textures first: resolving them may upload, flush or reset the texture
+    // pool, none of which may happen once this draw's state is bound.
+    TextureBindings vs_tex, ps_tex;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const uint32_t resets = texture_resets_;
+        PrepareTextures(st, *vs.meta, vs_tex);
+        PrepareTextures(st, *ps.meta, ps_tex);
+        if (resets == texture_resets_) break;   // handles from before a reset are stale
+    }
+    if (texture_uploads_pending_) {
+        // New texture data (copy engine) or render targets drawn since the
+        // last barrier: finish them before sampling.
+        dkCmdBufBarrier(cmdbuf_, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
+        texture_uploads_pending_ = descriptors_written_ = rt_written_ = false;
+    } else if (descriptors_written_) {
+        dkCmdBufBarrier(cmdbuf_, DkBarrier_None, DkInvalidateFlags_Descriptors);
+        descriptors_written_ = false;
+    }
+
     BindTargets(st);
     ApplyFixedFunction(st);
     const DkShader* stages[] = {vs.shader, ps.shader};
     dkCmdBufBindShaders(cmdbuf_, DkStageFlag_GraphicsMask, stages, 2);
-    BindStageResources(st, *vs.meta, DkStage_Vertex);
-    BindStageResources(st, *ps.meta, DkStage_Fragment);
+    BindStageResources(st, *vs.meta, DkStage_Vertex, vs_tex);
+    BindStageResources(st, *ps.meta, DkStage_Fragment, ps_tex);
     if (!SetupVertexInput(st, ids.attribs, *vs.meta)) {
         ++stats_.draws_skipped;
         return;
     }
 
     ++stats_.draws_issued;
+    rt_written_ = true;
     if (!d.indexed) {
         dkCmdBufDraw(cmdbuf_, prim, d.count, d.instances, d.first_vertex, 0);
         return;
