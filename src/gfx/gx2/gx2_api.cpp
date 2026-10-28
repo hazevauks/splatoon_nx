@@ -807,8 +807,9 @@ SNX_HLE("gx2", GX2CopyDisplayList) {
 }
 
 // void GX2PatchDisplayList(void* list, GX2PatchShaderType, uint32 byteOffset, void* shader)
-// The dword at `byteOffset` is the shader-start register value of a
-// SET_CONTEXT_REG packet; replace it with the new shader's program address.
+// `byteOffset` is the header of the SET_CONTEXT_REG packet that starts with
+// the shader-start register: the value to replace is two dwords further
+// (header, register offset, value; Cemu's GX2_Command.cpp).
 // (The game records its model display lists before the shader programs are
 // placed and patches them in afterwards.)
 SNX_HLE("gx2", GX2PatchDisplayList) {
@@ -831,7 +832,7 @@ SNX_HLE("gx2", GX2PatchDisplayList) {
     }
     if (!list) return;
     NoteProgram(program, size);
-    Mem().Write<uint32_t>(list + offset, program >> 8);
+    Mem().Write<uint32_t>(list + (offset & ~3u) + 8, program >> 8);
 }
 
 // --- Context states (GX2ContextState) -------------------------------------------
