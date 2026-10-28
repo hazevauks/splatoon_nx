@@ -2,6 +2,7 @@
 #include "os/coreinit/os_thread.h"
 
 #include "common/log.h"
+#include "os/coreinit/os_sync.h"
 #include "os/coreinit/os_types.h"
 #include "os/hle/hle.h"
 #include "os/memory/guest_memory.h"
@@ -173,8 +174,14 @@ void LogGuestThreadStates() {
         char at31[24] = "";
         if (c.r[31] >= 0x10000000u && Mem().IsCommitted(c.r[31], 4))
             std::snprintf(at31, sizeof(at31), " [r31]=%08x", Mem().Read<uint32_t>(c.r[31]));
-        SNX_INFO("watchdog", "  cpu 0x%08x %-24.24s prio %2d aff %x lr=%08x r1=%08x r3=%08x r30=%08x r31=%08x%s%s",
-                 addr, name, t->cafe_priority, t->affinity, c.lr, c.r[1], c.r[3], c.r[30], c.r[31], at31, reserve);
+        // A thread blocked in OSLockMutex/OSFastMutex_Lock still has the mutex in r3.
+        char mutex[48] = "";
+        uint32_t owner = 0, depth = 0;
+        if (DescribeMutex(c.r[3], &owner, &depth))
+            std::snprintf(mutex, sizeof(mutex), " mutex(r3) owner=%08x depth=%u", owner, depth);
+        SNX_INFO("watchdog", "  cpu 0x%08x %-24.24s prio %2d aff %x lr=%08x r1=%08x r3=%08x r30=%08x r31=%08x%s%s%s",
+                 addr, name, t->cafe_priority, t->affinity, c.lr, c.r[1], c.r[3], c.r[30], c.r[31], at31, reserve,
+                 mutex);
     }
 }
 uint32_t CurrentThreadGuestAddr() { return tls_thread ? tls_thread->guest_addr : 0; }

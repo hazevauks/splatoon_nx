@@ -27,6 +27,14 @@ struct RecursiveMutex {
     Mutex m{};
     Handle owner = INVALID_HANDLE;
     uint32_t depth = 0;
+    // Diagnostics only (watchdog): owning guest thread, or the host handle
+    // with the top bit set for host threads (AX frame thread, alarms).
+    std::atomic<uint32_t> owner_tag{0};
+
+    void Tag() {
+        const uint32_t guest = CurrentThreadGuestAddr();
+        owner_tag.store(guest ? guest : (0x80000000u | uint32_t(owner)), std::memory_order_relaxed);
+    }
 
     RecursiveMutex() { mutexInit(&m); }
 
@@ -39,6 +47,7 @@ struct RecursiveMutex {
         mutexLock(&m);
         owner = self;
         depth = 1;
+        Tag();
     }
     bool TryLock() {
         const Handle self = threadGetCurHandle();
@@ -49,6 +58,7 @@ struct RecursiveMutex {
         if (!mutexTryLock(&m)) return false;
         owner = self;
         depth = 1;
+        Tag();
         return true;
     }
     void Unlock() {
@@ -58,6 +68,7 @@ struct RecursiveMutex {
         }
         if (--depth == 0) {
             owner = INVALID_HANDLE;
+            owner_tag.store(0, std::memory_order_relaxed);
             mutexUnlock(&m);
         }
     }
@@ -66,9 +77,11 @@ struct RecursiveMutex {
         const uint32_t saved = depth;
         owner = INVALID_HANDLE;
         depth = 0;
+        owner_tag.store(0, std::memory_order_relaxed);
         condvarWait(cv, &m);
         owner = threadGetCurHandle();
         depth = saved;
+        Tag();
     }
 };
 
@@ -116,6 +129,15 @@ public:
         mutexUnlock(&s.m);
         return obj;
     }
+    /// Existing object or nullptr (never creates one).
+    T* Find(uint32_t addr) {
+        Shard& s = shards_[ShardOf(addr)];
+        mutexLock(&s.m);
+        auto it = s.map.find(addr);
+        T* obj = it == s.map.end() ? nullptr : it->second.get();
+        mutexUnlock(&s.m);
+        return obj;
+    }
     T& Reset(uint32_t addr) {
         Shard& s = shards_[ShardOf(addr)];
         mutexLock(&s.m);
@@ -158,6 +180,14 @@ void MirrorMutexOwner(uint32_t addr, const RecursiveMutex& m) {
 constexpr uint64_t kCafeTicksPerSecond = 62156250;
 
 } // namespace
+
+bool DescribeMutex(uint32_t addr, uint32_t* owner_tag, uint32_t* depth) {
+    RecursiveMutex* m = Mutexes().Find(addr);
+    if (!m) return false;
+    *owner_tag = m->owner_tag.load(std::memory_order_relaxed);
+    *depth = m->depth;
+    return true;
+}
 
 void ForgetSyncObjects(uint32_t base, uint32_t size) {
     Mutexes().ForgetRange(base, size);

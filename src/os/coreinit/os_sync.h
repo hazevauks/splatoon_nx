@@ -27,4 +27,8 @@ namespace splatnx::os {
 /// call when a heap block that may contain sync objects is freed and reused.
 void ForgetSyncObjects(uint32_t base, uint32_t size);
 
+/// Watchdog: owner (guest OSThread*, or 0x80000000|host handle) and
+/// recursion depth of the OSMutex/OSFastMutex at `addr`; false if none exists.
+bool DescribeMutex(uint32_t addr, uint32_t* owner_tag, uint32_t* depth);
+
 } // namespace splatnx::os
