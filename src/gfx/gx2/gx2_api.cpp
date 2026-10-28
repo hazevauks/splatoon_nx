@@ -436,6 +436,13 @@ namespace {
 void SetContextRegs(Writer& w, uint32_t first, std::initializer_list<uint32_t> values) {
     w.SetRegs(kSetContextReg, kContextBase, first, std::span<const uint32_t>(values.begin(), values.size()));
 }
+
+/// A shader's program address: its program pointer, or the memory of its
+/// GX2RBuffer (pointer in word 3) when that is null (Cemu's GetProgramAddr).
+template <typename Shader>
+uint32_t ProgramAddr(const Shader& s) {
+    return uint32_t(s.program) ? uint32_t(s.program) : uint32_t(s.gx2r_buffer[3]);
+}
 } // namespace
 
 // void GX2SetVertexShader(const GX2VertexShader*)
@@ -445,18 +452,19 @@ void SetContextRegs(Writer& w, uint32_t first, std::initializer_list<uint32_t> v
 SNX_HLE("gx2", GX2SetVertexShader) {
     const auto* vs = hle::ArgPtr<const VertexShader>(cpu, 0);
     if (!vs) return;
-    NoteProgram(vs->program, vs->size);
+    const uint32_t vs_program = ProgramAddr(*vs);
+    NoteProgram(vs_program, vs->size);
     const uint32_t out_ids = std::min<uint32_t>(vs->regs[3], 10);
     const uint32_t semantics = std::min<uint32_t>(vs->regs[16], 32);
     const bool geometry_mode = uint32_t(vs->mode) == 3;   // GX2_SHADER_MODE_GEOMETRY_SHADER
     Emit([&](Writer& w) {
         if (geometry_mode) {   // VS runs as ES; the GS setter owns the VS control registers
             SetContextRegs(w, reg::SQ_PGM_START_ES,
-                           {uint32_t(vs->program) >> 8, uint32_t(vs->size) >> 3, 0x100000, 0x100000, vs->regs[0]});
+                           {vs_program >> 8, uint32_t(vs->size) >> 3, 0x100000, 0x100000, vs->regs[0]});
             return;
         }
         SetContextRegs(w, reg::SQ_PGM_START_VS,
-                       {uint32_t(vs->program) >> 8, uint32_t(vs->size) >> 3, 0x100000, 0x100000, vs->regs[0]});
+                       {vs_program >> 8, uint32_t(vs->size) >> 3, 0x100000, 0x100000, vs->regs[0]});
         w.SetContextReg(reg::VGT_PRIMITIVEID_EN, vs->regs[1]);
         w.SetContextReg(reg::SPI_VS_OUT_CONFIG, vs->regs[2]);
         w.SetContextReg(reg::PA_CL_VS_OUT_CNTL, vs->regs[14]);
@@ -484,11 +492,12 @@ SNX_HLE("gx2", GX2SetVertexShader) {
 SNX_HLE("gx2", GX2SetPixelShader) {
     const auto* ps = hle::ArgPtr<const PixelShader>(cpu, 0);
     if (!ps) return;
-    NoteProgram(ps->program, ps->size);
+    const uint32_t ps_program = ProgramAddr(*ps);
+    NoteProgram(ps_program, ps->size);
     const uint32_t inputs = std::min<uint32_t>(ps->regs[4], 32);
     Emit([&](Writer& w) {
         SetContextRegs(w, reg::SQ_PGM_START_PS,
-                       {uint32_t(ps->program) >> 8, uint32_t(ps->size) >> 3, 0x100000, 0x100000, ps->regs[0]});
+                       {ps_program >> 8, uint32_t(ps->size) >> 3, 0x100000, 0x100000, ps->regs[0]});
         w.SetContextReg(reg::SQ_PGM_EXPORTS_PS, ps->regs[1]);
         SetContextRegs(w, reg::SPI_PS_IN_CONTROL_0, {ps->regs[2], ps->regs[3]});
         uint32_t cntl[32];
@@ -795,6 +804,34 @@ SNX_HLE("gx2", GX2CopyDisplayList) {
     const void* src = hle::ArgPtr<const void>(cpu, 0);
     const uint32_t bytes = hle::ArgU32(cpu, 1);
     if (src) Emit([&](Writer& w) { w.Raw(src, bytes); });
+}
+
+// void GX2PatchDisplayList(void* list, GX2PatchShaderType, uint32 byteOffset, void* shader)
+// The dword at `byteOffset` is the shader-start register value of a
+// SET_CONTEXT_REG packet; replace it with the new shader's program address.
+// (The game records its model display lists before the shader programs are
+// placed and patches them in afterwards.)
+SNX_HLE("gx2", GX2PatchDisplayList) {
+    const uint32_t list = hle::ArgU32(cpu, 0), type = hle::ArgU32(cpu, 1);
+    const uint32_t offset = hle::ArgU32(cpu, 2);
+    uint32_t program = 0, size = 0;
+    switch (type) {
+    case 1:
+        if (const auto* fs = hle::ArgPtr<const FetchShader>(cpu, 3)) program = fs->program, size = fs->size;
+        break;
+    case 2:
+        if (const auto* vs = hle::ArgPtr<const VertexShader>(cpu, 3)) program = ProgramAddr(*vs), size = vs->size;
+        break;
+    case 5:
+        if (const auto* ps = hle::ArgPtr<const PixelShader>(cpu, 3)) program = ProgramAddr(*ps), size = ps->size;
+        break;
+    default:   // 3 = geometry copy shader, 4 = geometry shader: not translated yet
+        SNX_WARN("gx2", "GX2PatchDisplayList: unsupported patch type %u", type);
+        return;
+    }
+    if (!list) return;
+    NoteProgram(program, size);
+    Mem().Write<uint32_t>(list + offset, program >> 8);
 }
 
 // --- Context states (GX2ContextState) -------------------------------------------
