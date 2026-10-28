@@ -15,6 +15,7 @@
 #include "os/memory/guest_memory.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstring>
 #include <memory>
@@ -429,8 +430,16 @@ SNX_HLE("gx2", GX2GetGeometryShaderStackEntries) { hle::Return(cpu, (ShaderResou
 // Geometry-shader ring buffers (ESGS / GSVS) only exist on Latte; the game
 // allocates them, so report a plausible size (4 dwords per item x 4096
 // items, not bit-exact) and ignore the buffers.
-SNX_HLE("gx2", GX2CalcGeometryShaderInputRingBufferSize) { hle::Return(cpu, hle::ArgU32(cpu, 0) * 4 * 0x1000); }
-SNX_HLE("gx2", GX2CalcGeometryShaderOutputRingBufferSize) { hle::Return(cpu, hle::ArgU32(cpu, 0) * 4 * 0x1000); }
+SNX_HLE("gx2", GX2CalcGeometryShaderInputRingBufferSize) {
+    const uint32_t size = hle::ArgU32(cpu, 0) * 4 * 0x1000;
+    SNX_INFO("gx2", "GS input ring: item %u -> %u bytes", hle::ArgU32(cpu, 0), size);
+    hle::Return(cpu, size);
+}
+SNX_HLE("gx2", GX2CalcGeometryShaderOutputRingBufferSize) {
+    const uint32_t size = hle::ArgU32(cpu, 0) * 4 * 0x1000;
+    SNX_INFO("gx2", "GS output ring: item %u -> %u bytes", hle::ArgU32(cpu, 0), size);
+    hle::Return(cpu, size);
+}
 SNX_HLE("gx2", GX2SetGeometryShaderInputRingBuffer) {}
 SNX_HLE("gx2", GX2SetGeometryShaderOutputRingBuffer) {}
 SNX_HLE("gx2", GX2SetShaderModeEx) {}
@@ -788,6 +797,16 @@ SNX_HLE("gx2", GX2CalcSurfaceSizeAndAlignment) {
         mip_total += ((lw * lh * info_bytes * depth) + 0x1FFF) & ~0x1FFFu;
     }
     s->mipmap_size = mip_total;
+    // Bring-up: these sizes come from a conservative stand-in and the game
+    // allocates them from its own heaps — log the big ones and a running total.
+    static std::atomic<uint64_t> total{0};
+    const uint64_t bytes = uint64_t(s->image_size) + s->mipmap_size;
+    const uint64_t sum = total.fetch_add(bytes) + bytes;
+    if (bytes >= 0x100000)
+        SNX_INFO("gx2", "surface %ux%ux%u fmt 0x%x tile %u mips %u -> %u + %u bytes (total %llu KiB, lr=0x%08x)",
+                 uint32_t(s->width), uint32_t(s->height), depth, uint32_t(s->format), uint32_t(s->tile_mode),
+                 uint32_t(s->mip_levels), uint32_t(s->image_size), uint32_t(s->mipmap_size),
+                 static_cast<unsigned long long>(sum >> 10), cpu->lr);
 }
 
 } // namespace splatnx::gx2

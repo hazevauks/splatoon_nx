@@ -80,7 +80,31 @@ void rbrew_dispatch(CPUState* cpu, uint32_t guest_addr) {
     splatnx::hle::CallGuest(cpu, guest_addr);
 }
 
-void rbrew_call_indirect(CPUState* cpu, uint32_t guest_addr) { rbrew_dispatch(cpu, guest_addr); }
+void rbrew_call_indirect(CPUState* cpu, uint32_t guest_addr) {
+    // Bring-up probe (Gambit.rpx v16): sead::ExpHeap::create takes the new
+    // heap's memory from its parent through a virtual call returning here.
+    // Logs large child heaps and every failure with the parent's range.
+    constexpr uint32_t kSeadHeapCreateAllocReturn = 0x02822510u;
+    if (cpu->lr != kSeadHeapCreateAllocReturn) {
+        rbrew_dispatch(cpu, guest_addr);
+        return;
+    }
+    const uint32_t parent = cpu->r[3], size = cpu->r[4];
+    rbrew_dispatch(cpu, guest_addr);
+    if (cpu->r[3] && size < 0x100000) return;
+    auto& mem = splatnx::os::Mem();
+    auto field = [&](uint32_t heap, uint32_t off) {
+        return heap && mem.IsCommitted(heap + off, 4) ? mem.Read<uint32_t>(heap + off) : 0u;
+    };
+    if (cpu->r[3]) {
+        SNX_INFO("sead", "heap 0x%08x [0x%08x +0x%x] gave 0x%x bytes -> 0x%08x", parent, field(parent, 0x1C),
+                 field(parent, 0x20), size, cpu->r[3]);
+        return;
+    }
+    SNX_ERROR("sead", "heap 0x%08x could not give 0x%x bytes; heap chain:", parent, size);
+    for (uint32_t h = parent, depth = 0; h && depth < 6; h = field(h, 0x24), ++depth)
+        SNX_ERROR("sead", "  0x%08x start 0x%08x size 0x%x", h, field(h, 0x1C), field(h, 0x20));
+}
 
 // hle::CallGuest falls back here for addresses it does not own.
 void splatnx_guest_call(CPUState* cpu, uint32_t guest_addr) {
