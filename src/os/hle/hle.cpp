@@ -31,16 +31,62 @@ struct Registry {
     std::shared_mutex mutex;
     std::unordered_map<std::string, HleFn> functions;
     std::unordered_map<std::string, uint32_t> data_imports;   // module.symbol -> variable value
-    std::unordered_map<uint32_t, HleFn> by_address;          // import stubs + host thunks
-    std::unordered_map<uint32_t, std::string> stub_names;    // for diagnostics
+    std::unordered_map<uint32_t, std::string> stub_names;    // names for the address table (stable c_str)
     std::unordered_map<std::string, uint32_t> export_thunks; // OSDynLoad_FindExport results
-    std::unordered_set<std::string> warned;
 };
 
 Registry& R() {
     static Registry r;
     return r;
 }
+
+// --- HLE entry addresses ---------------------------------------------------------
+// Import stubs, pre-link trampolines and host thunks, looked up on *every*
+// guest -> HLE call. Lock-free for readers: a shared_mutex here once froze
+// the game — a reader preempted while holding it (by a guest thread spinning
+// on the same core) plus one pending writer blocked every other thread's
+// calls. Append-only open addressing; writers are serialised by R().mutex.
+struct AddrSlot {
+    std::atomic<uint32_t> addr{0};
+    std::atomic<HleFn> fn{nullptr};
+    std::atomic<const char*> name{nullptr};
+};
+constexpr uint32_t kAddrSlotBits = 13;   // 8192 slots: ~1250 imports + thunks
+constexpr uint32_t kAddrSlots = 1u << kAddrSlotBits;
+
+AddrSlot* AddrTable() {
+    static AddrSlot table[kAddrSlots];
+    return table;
+}
+
+uint32_t AddrHash(uint32_t addr) { return ((addr >> 2) * 0x9E3779B1u) >> (32 - kAddrSlotBits); }
+
+/// Caller holds R().mutex exclusively.
+void PublishAddress(uint32_t addr, HleFn fn, const char* name) {
+    AddrSlot* t = AddrTable();
+    for (uint32_t i = AddrHash(addr), n = 0; n < kAddrSlots; i = (i + 1) & (kAddrSlots - 1), ++n) {
+        const uint32_t cur = t[i].addr.load(std::memory_order_acquire);
+        if (cur != addr && cur != 0) continue;
+        t[i].fn.store(fn, std::memory_order_relaxed);
+        t[i].name.store(name, std::memory_order_relaxed);
+        if (cur == 0) t[i].addr.store(addr, std::memory_order_release);
+        return;
+    }
+    SNX_ERROR("hle", "HLE address table full (0x%08x dropped)", addr);
+}
+
+const AddrSlot* LookupAddress(uint32_t addr) {
+    const AddrSlot* t = AddrTable();
+    for (uint32_t i = AddrHash(addr), n = 0; n < kAddrSlots; i = (i + 1) & (kAddrSlots - 1), ++n) {
+        const uint32_t cur = t[i].addr.load(std::memory_order_acquire);
+        if (cur == addr) return &t[i];
+        if (cur == 0) return nullptr;
+    }
+    return nullptr;
+}
+
+std::mutex g_warned_mutex;
+std::unordered_set<std::string> g_warned;
 
 thread_local const char* tls_import_name = nullptr;
 
@@ -71,9 +117,8 @@ CallTrace& Trace() {
 void UnimplementedStub(GuestCPU* cpu) {
     const char* name = tls_import_name ? tls_import_name : "<unknown import>";
     {
-        auto& r = R();
-        std::unique_lock lock(r.mutex);
-        if (!r.warned.insert(name).second) {
+        std::lock_guard lock(g_warned_mutex);
+        if (!g_warned.insert(name).second) {
             cpu->r[3] = 0;
             return;
         }
@@ -108,8 +153,9 @@ void BindImports(const loader::RpxImage& image) {
     auto bind = [&](uint32_t addr, const std::string& module, const std::string& name) {
         HleFn fn = Find(module, name);
         std::unique_lock lock(r.mutex);
-        r.stub_names[addr] = Key(module, name);
-        r.by_address[addr] = fn ? fn : &UnimplementedStub;
+        std::string& stored = r.stub_names[addr];
+        stored = Key(module, name);
+        PublishAddress(addr, fn ? fn : &UnimplementedStub, stored.c_str());
         return fn != nullptr;
     };
     auto write_data = [&](uint32_t addr, const std::string& module, const std::string& name) {
@@ -144,10 +190,8 @@ void BindImports(const loader::RpxImage& image) {
 }
 
 HleFn FindByStubAddress(uint32_t guest_addr) {
-    auto& r = R();
-    std::shared_lock lock(r.mutex);
-    auto it = r.by_address.find(guest_addr);
-    return it == r.by_address.end() ? nullptr : it->second;
+    const AddrSlot* slot = LookupAddress(guest_addr);
+    return slot ? slot->fn.load(std::memory_order_relaxed) : nullptr;
 }
 
 void RegisterDataImport(std::string_view module, std::string_view symbol, uint32_t value) {
@@ -164,7 +208,7 @@ uint32_t MakeHostThunk(HleFn fn) {
     os::Mem().Write<uint32_t>(addr, 0x4E800020u);
     auto& r = R();
     std::unique_lock lock(r.mutex);
-    r.by_address[addr] = fn;
+    PublishAddress(addr, fn, nullptr);
     return addr;
 }
 
@@ -191,18 +235,17 @@ uint32_t ExportAddress(std::string_view module, std::string_view symbol, bool is
     }
     if (!addr) return 0;
     std::unique_lock lock(r.mutex);
-    r.stub_names[addr] = key;
+    std::string& stored = r.stub_names[addr];
+    stored = key;
+    if (const AddrSlot* slot = LookupAddress(addr))   // name the thunk for the logging stub
+        PublishAddress(addr, slot->fn.load(std::memory_order_relaxed), stored.c_str());
     return r.export_thunks.emplace(key, addr).first->second;   // a racing duplicate just leaks 8 bytes
 }
 
 void CallGuest(GuestCPU* cpu, uint32_t addr) {
-    if (HleFn fn = FindByStubAddress(addr)) {
-        auto& r = R();
-        {
-            std::shared_lock lock(r.mutex);
-            auto it = r.stub_names.find(addr);
-            tls_import_name = it == r.stub_names.end() ? nullptr : it->second.c_str();
-        }
+    if (const AddrSlot* slot = LookupAddress(addr)) {
+        HleFn fn = slot->fn.load(std::memory_order_relaxed);
+        tls_import_name = slot->name.load(std::memory_order_relaxed);
         CallTrace& t = Trace();
         t.import.store(tls_import_name, std::memory_order_relaxed);
         t.lr.store(cpu->lr, std::memory_order_relaxed);
