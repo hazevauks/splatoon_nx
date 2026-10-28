@@ -161,13 +161,20 @@ SNX_HLE("coreinit", UCReadSysConfig) {
 // Splatoon waits on an event its callback signals, so the request must
 // complete. Offline, Cemu completes it at once with success (anything else
 // soft-locks Splatoon); the callback runs here, before the game waits.
+// nn::Result is a class, passed by pointer: it goes in a small frame below
+// the caller's stack pointer (back chain, LR save word, result).
 namespace {
 void CompleteFpAsync(GuestCPU* cpu) {
     const uint32_t callback = hle::ArgU32(cpu, 0), param = hle::ArgU32(cpu, 1);
     if (callback) {
-        cpu->r[3] = 0;   // nn::Result success
+        const uint32_t sp = cpu->r[1], frame = sp - 32;
+        Mem().Write<uint32_t>(frame, sp);
+        Mem().Write<uint32_t>(frame + 16, 0);   // nn::Result success
+        cpu->r[1] = frame;
+        cpu->r[3] = frame + 16;
         cpu->r[4] = param;
         hle::CallGuest(cpu, callback);
+        cpu->r[1] = sp;
     }
     hle::Return(cpu, 0);
 }
