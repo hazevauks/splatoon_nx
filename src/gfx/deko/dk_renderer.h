@@ -33,6 +33,7 @@
 #include <deko3d.h>
 
 #include <array>
+#include <string>
 #include <functional>
 #include <map>
 #include <memory>
@@ -214,6 +215,13 @@ private:
     std::unordered_map<uint64_t, uint32_t> sampler_descriptors_;        // sampler words hash -> descriptor
     std::function<CompositeLayout()> layout_provider_;
     RendererStats stats_;
+
+    // GPU fault hunting (file <root>/gpu_debug present): every draw / copy is
+    // submitted alone and waited for, so the operation that faults the GPU is
+    // the last one described in the log. Slow.
+    bool debug_sync_ = false, gpu_failed_ = false;
+    std::string debug_op_, debug_prev_op_, debug_textures_;
+    void DebugSync();
 };
 
 } // namespace splatnx::gfx

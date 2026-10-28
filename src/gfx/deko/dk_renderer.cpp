@@ -61,6 +61,14 @@ DkRenderer::~DkRenderer() { Shutdown(); }
 // Init / shutdown
 // ---------------------------------------------------------------------------
 bool DkRenderer::Init(const std::string& shader_cache_path, const std::string& harvest_path) {
+    {
+        const std::string flag = harvest_path.substr(0, harvest_path.rfind('/')) + "/gpu_debug";
+        if (std::FILE* f = std::fopen(flag.c_str(), "rb")) {
+            std::fclose(f);
+            debug_sync_ = true;
+            SNX_WARN("gfx", "GPU debug: every draw is submitted and waited for (%s present)", flag.c_str());
+        }
+    }
     DkDeviceMaker dev_maker;
     dkDeviceMakerDefaults(&dev_maker);
     // Cemu's Vulkan conventions, which the translated shaders follow: depth
@@ -183,6 +191,27 @@ void DkRenderer::BindDescriptorSets() {
                                      kMaxSamplerDescriptors);
 }
 
+void DkRenderer::DebugSync() {
+    if (!debug_sync_ || gpu_failed_) return;
+    DkFence fence{};
+    dkCmdBufSignalFence(cmdbuf_, &fence, true);
+    dkQueueSubmitCommands(queue_, dkCmdBufFinishList(cmdbuf_));
+    dkQueueFlush(queue_);
+    const DkResult r = dkFenceWait(&fence, 2000000000ll);   // 2 s
+    dkCmdBufClear(cmdbuf_);
+    cmd_cursor_ = 0;
+    upload_cursor_ = 0;
+    CmdBufAddMem(this, cmdbuf_, kCmdChunk);
+    BindDescriptorSets();
+    if (r != DkResult_Success || dkQueueIsInErrorState(queue_)) {
+        // A fault is only reported by the submission after the faulting one.
+        gpu_failed_ = true;
+        SNX_ERROR("gfx", "GPU %s after: %s", r == DkResult_Timeout ? "TIMEOUT" : "ERROR", debug_op_.c_str());
+        SNX_ERROR("gfx", "previous operation: %s", debug_prev_op_.c_str());
+    }
+    debug_prev_op_ = debug_op_;
+}
+
 void DkRenderer::FlushIfLow() {
     if (cmd_cursor_ + kCmdHeadroom <= cmd_size_ / 2 && upload_cursor_ + kUploadHeadroom <= upload_size_ / 2) return;
     Flush();
@@ -295,6 +324,12 @@ void DkRenderer::ClearColor(const ColorBuffer& cb, const float rgba[4]) {
     targets_dirty_ = true;
     rt_written_ = true;
     ++stats_.clears;
+    if (debug_sync_) {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "clear color %08x %ux%u", uint32_t(s.image), surf->width, surf->height);
+        debug_op_ = buf;
+        DebugSync();
+    }
 }
 
 void DkRenderer::ClearDepthStencil(const DepthBuffer& db, uint32_t flags, float depth, uint8_t stencil) {
@@ -359,6 +394,13 @@ void DkRenderer::CopySurface(const gx2::Surface& src, uint32_t src_mip, uint32_t
         dkCmdBufBlitImage(cmdbuf_, &sv, &sr, &dv, &dr, DkBlitFlag_FilterLinear, 0);
     rt_written_ = true;
     targets_dirty_ = true;
+    if (debug_sync_) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "copy surface %08x %ux%u fmt %d -> %08x %ux%u fmt %d", uint32_t(src.image),
+                      s->width, s->height, int(s->format), uint32_t(dst.image), d->width, d->height, int(d->format));
+        debug_op_ = buf;
+        DebugSync();
+    }
 }
 
 void DkRenderer::FillScanBuffer(ScanTarget target, float r, float g, float b) {
@@ -786,6 +828,7 @@ void DkRenderer::Draw(const GpuState& st, const DrawCall& d, const FetchLayout* 
     // Textures first: resolving them may upload, flush or reset the texture
     // pool, none of which may happen once this draw's state is bound.
     TextureBindings vs_tex, ps_tex;
+    if (debug_sync_) debug_textures_.clear();
     for (int attempt = 0; attempt < 2; ++attempt) {
         const uint32_t resets = texture_resets_;
         PrepareTextures(st, *vs.meta, vs_tex);
@@ -815,8 +858,21 @@ void DkRenderer::Draw(const GpuState& st, const DrawCall& d, const FetchLayout* 
 
     ++stats_.draws_issued;
     rt_written_ = true;
+    if (debug_sync_) {
+        const ColorTarget c0 = st.DecodeColorTarget(0);
+        const DepthTarget db = st.DecodeDepthTarget();
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "draw %u (frame %u): VS %016llx PS %016llx prim %u count %u inst %u %s | RT0 %08x %ux%u fmt %03x | "
+                      "DB %08x %ux%u fmt %03x | textures: ",
+                      stats_.draws_issued, stats_.frames, (unsigned long long)ids.vertex, (unsigned long long)ids.pixel,
+                      uint32_t(d.mode), d.count, d.instances, d.indexed ? "indexed" : "auto", c0.enabled ? c0.base : 0,
+                      c0.pitch, c0.height, c0.format, db.enabled ? db.base : 0, db.pitch, db.height, db.format);
+        debug_op_ = buf + debug_textures_;
+    }
     if (!d.indexed) {
         dkCmdBufDraw(cmdbuf_, prim, d.count, d.instances, d.first_vertex, 0);
+        DebugSync();
         return;
     }
     const uint32_t isize = d.index_32bit ? 4 : 2;
@@ -830,6 +886,7 @@ void DkRenderer::Draw(const GpuState& st, const DrawCall& d, const FetchLayout* 
     }
     dkCmdBufBindIdxBuffer(cmdbuf_, d.index_32bit ? DkIdxFormat_Uint32 : DkIdxFormat_Uint16, ib.gpu);
     dkCmdBufDrawIndexed(cmdbuf_, prim, d.count, d.instances, 0, int32_t(d.first_vertex), 0);
+    DebugSync();
 }
 
 } // namespace splatnx::gfx

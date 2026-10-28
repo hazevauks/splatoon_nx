@@ -101,7 +101,8 @@ add_library(splatnx_cemu_latte STATIC
     ${CEMU_LATTE_DIR}/glue/GX2TextureRegs.cpp
     ${CEMU_LATTE_DIR}/Cafe/HW/Latte/LatteAddrLib/LatteAddrLib.cpp
     ${CEMU_LATTE_DIR}/Cafe/HW/Latte/LatteAddrLib/LatteAddrLib_Coord.cpp
-    ${CEMU_LATTE_DIR}/glue/LatteTextureDetile.cpp)
+    ${CEMU_LATTE_DIR}/glue/LatteTextureDetile.cpp
+    ${CEMU_LATTE_DIR}/glue/GX2SurfaceCalc.cpp)
 splatnx_use_cemu_latte(splatnx_cemu_latte)
 
 # -----------------------------------------------------------------------------
@@ -266,6 +267,8 @@ if(NOT SPLATNX_SWITCH)
         # guest_heap is platform-independent: test it on the host too.
         add_executable(splatnx_tests tests/test_main.cpp src/os/memory/guest_heap.cpp)
         target_link_libraries(splatnx_tests PRIVATE splatnx_assets splatnx_loader splatnx_warnings)
+        splatnx_use_cemu_latte(splatnx_tests)
+        target_link_libraries(splatnx_tests PRIVATE splatnx_cemu_latte)
         add_test(NAME splatnx_tests COMMAND splatnx_tests)
     endif()
 endif()

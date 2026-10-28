@@ -7,6 +7,8 @@
 #include "runtime/rebrewu_runtime.h"
 #include "os/memory/guest_heap.h"
 
+#include "glue/GX2SurfaceCalc.h"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -194,7 +196,37 @@ static void TestRuntimePairedSingles() {
     CHECK(cpu.f[7] == 1.5 * 0.25 + 1.5 && cpu.ps1[7] == 2.0 * -4.0 + 2.0);
 }
 
+
+// GX2CalcSurfaceSizeAndAlignment (Cemu's port on AddrLib) for Splatoon's
+// TV/DRC render target shapes and a texture too small for macro tiling.
+static void TestSurfaceCalc() {
+    auto calc = [](uint32_t w, uint32_t h, uint32_t format, uint32_t res_flag, uint32_t out[4]) {
+        uint8_t s[0x74] = {};
+        auto put = [&](uint32_t off, uint32_t v) { store_be<uint32_t>(s + off, v); };
+        put(0x00, 1);   // 2D
+        put(0x04, w);
+        put(0x08, h);
+        put(0x0C, 1);
+        put(0x10, 1);
+        put(0x14, format);
+        put(0x1C, res_flag);
+        cemu_latte::CalcSurfaceSizeAndAlignment(s);
+        out[0] = load_be<uint32_t>(s + 0x20);   // image size
+        out[1] = load_be<uint32_t>(s + 0x3C);   // pitch
+        out[2] = load_be<uint32_t>(s + 0x30);   // tile mode
+        out[3] = load_be<uint32_t>(s + 0x34);   // swizzle
+    };
+    uint32_t r[4];
+    calc(1280, 720, 0x19, 2, r);
+    CHECK(r[0] == 3686400 && r[1] == 1280 && r[2] == 4 && r[3] == 0xD0000);
+    calc(854, 480, 0x19, 2, r);
+    CHECK(r[0] == 1658880 && r[1] == 864);   // pitch aligned to a 32-pixel macro tile
+    calc(4, 4, 0x1A, 1, r);   // too small for a macro tile: 1D, no swizzle stop level
+    CHECK(r[2] == 2 && r[3] == 0);
+}
+
 int main() {
+    TestSurfaceCalc();
     TestBswap();
     TestRuntimeInteger();
     TestRuntimePairedSingles();

@@ -56,6 +56,10 @@ uint32_t FetchShaderResources();
 /// GX2InitTextureRegs on a guest GX2Texture, and the 7 SQ_TEX_RESOURCE words
 /// GX2Set*Texture writes for it (Cemu's reproduction of GX2).
 void InitTextureRegs(uint8_t* texture);
+
+/// GX2CalcSurfaceSizeAndAlignment on a guest GX2Surface (tile mode, levels,
+/// swizzle stop level, sizes, pitch, mip offsets) with Cemu's AddrLib.
+void CalcSurfaceSizeAndAlignment(uint8_t* surface);
 void TextureResourceWords(const uint8_t* texture, uint32_t out[7]);
 
 /// Cemu's compacted register state (1854 words, the .lsh format) for the

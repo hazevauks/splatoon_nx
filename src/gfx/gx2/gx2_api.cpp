@@ -856,7 +856,13 @@ SNX_HLE("gx2", GX2Invalidate) {
 
 // --- Misc --------------------------------------------------------------------
 SNX_HLE("gx2", GX2SetAAMode) {}
-SNX_HLE("gx2", GX2SetSurfaceSwizzle) {}
+// void GX2SetSurfaceSwizzle(GX2Surface*, uint32 swizzle): bits 8.. of the
+// surface swizzle word (GX2 does not mask the value).
+SNX_HLE("gx2", GX2SetSurfaceSwizzle) {
+    auto* s = hle::ArgPtr<Surface>(cpu, 0);
+    if (!s) return;
+    s->swizzle = (uint32_t(s->swizzle) & ~0xFF00u) | (hle::ArgU32(cpu, 1) << 8);
+}
 SNX_HLE("gx2", GX2DebugTagUserString) {}
 SNX_HLE("gx2", GX2DebugTagUserStringVA) {}
 SNX_HLE("gx2", GX2SetSpecialState) {}
@@ -941,6 +947,22 @@ SNX_HLE("gx2", GX2CopySurface) {
     Emit([&](Writer& w) { w.Packet3(kHleCopySurface, body); });
 }
 
+// void GX2ConvertDepthBufferToTextureSurface(GX2DepthBuffer*, GX2Surface* dst, uint32 mip, uint32 slice):
+// a copy of the depth buffer's view (Cemu: GX2_Surface_Copy.cpp); nothing to
+// do when the texture aliases the depth buffer itself.
+SNX_HLE("gx2", GX2ConvertDepthBufferToTextureSurface) {
+    const uint32_t db = hle::ArgU32(cpu, 0), dst = hle::ArgU32(cpu, 1);
+    const auto* depth = hle::ArgPtr<const DepthBuffer>(cpu, 0);
+    const auto* surface = hle::ArgPtr<const Surface>(cpu, 1);
+    if (!depth || !surface || uint32_t(depth->surface.image) == uint32_t(surface->image)) return;
+    const uint32_t slices = std::max(1u, uint32_t(depth->view_num_slices));
+    for (uint32_t i = 0; i < slices; ++i) {
+        const uint32_t body[6] = {db, uint32_t(depth->view_mip), uint32_t(depth->view_first_slice) + i, dst,
+                                  hle::ArgU32(cpu, 2), hle::ArgU32(cpu, 3) + i};
+        Emit([&](Writer& w) { w.Packet3(kHleCopySurface, body); });
+    }
+}
+
 SNX_HLE("gx2", GX2SetRasterizerClipControl) { SetClipControl(hle::ArgU32(cpu, 0), hle::ArgU32(cpu, 1), false); }
 SNX_HLE("gx2", GX2SetRasterizerClipControlHalfZ) {
     SetClipControl(hle::ArgU32(cpu, 0), hle::ArgU32(cpu, 1), hle::ArgU32(cpu, 2));
@@ -964,97 +986,14 @@ SNX_HLE("gx2", GX2QueryGetOcclusionResult) {
 }
 
 // void GX2CalcSurfaceSizeAndAlignment(GX2Surface*)
-// AddrLib-style sizing for Latte (R600 family: 2 pipes, 4 banks, 256-byte pipe
-// interleave). Not bit-exact AddrLib, but it follows its rules — 8x8 micro
-// tiles, 2D macro tiles, 2D levels degrading to 1D when smaller than a macro
-// tile — because the game allocates exactly what we report from fixed-size
-// heaps: padding every surface to 64x64 blocks used to exhaust them
-// (MiiverseMgr's heap at boot).
-// TODO: port AddrLib's R600 path for bit-exact sizes (needed for GX2CopySurface
-// into game-allocated memory and for textures created at runtime).
-namespace {
-constexpr uint32_t kPipes = 2, kBanks = 4, kPipeInterleave = 256;
-
-uint32_t AlignUp(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
-
-bool IsLinear(TileMode m) { return m == TileMode::LinearAligned || m == TileMode::LinearSpecial; }
-bool Is1D(TileMode m) { return m == TileMode::Tiled1DThin1 || m == TileMode::Tiled1DThick; }
-bool IsThick(TileMode m) {
-    return m == TileMode::Tiled1DThick || m == TileMode::Tiled2DThick || m == TileMode::Tiled2BThick ||
-           m == TileMode::Tiled3DThick || m == TileMode::Tiled3BThick;
-}
-
-struct LevelLayout {
-    uint32_t pitch, height, slices;   // in elements (4x4 blocks for BC)
-    uint32_t bytes, base_align;
-};
-
-LevelLayout LayoutLevel(uint32_t w, uint32_t h, uint32_t slices, uint32_t bpe, TileMode mode) {
-    w = std::max(1u, w);
-    h = std::max(1u, h);
-    const uint32_t thickness = IsThick(mode) ? 4 : 1;
-    slices = AlignUp(std::max(1u, slices), thickness);
-    if (IsLinear(mode)) {
-        const uint32_t pitch = AlignUp(w, std::max(64u, kPipeInterleave / bpe));
-        return {pitch, h, slices, pitch * h * slices * bpe, kPipeInterleave};
-    }
-    if (!Is1D(mode)) {
-        // 2D/2B/3D/3B: macro tile = (8*banks) x (8*pipes) micro... widened so a
-        // macro-tile row spans the pipe interleave; base alignment = one macro tile.
-        const uint32_t pitch_align = 8 * kBanks * std::max(1u, kPipeInterleave / (bpe * 8 * thickness) / kPipes);
-        const uint32_t height_align = 8 * kPipes;
-        if (w >= pitch_align && h >= height_align) {
-            const uint32_t pitch = AlignUp(w, pitch_align), height = AlignUp(h, height_align);
-            return {pitch, height, slices, pitch * height * slices * bpe, pitch_align * height_align * bpe * thickness};
-        }
-        // Too small for a macro tile: AddrLib degrades the level to 1D.
-    }
-    const uint32_t pitch_align = std::max(8u, kPipeInterleave / (bpe * 8 * thickness));
-    const uint32_t pitch = AlignUp(w, pitch_align), height = AlignUp(h, 8);
-    return {pitch, height, slices, pitch * height * slices * bpe, std::max(kPipeInterleave, 64 * bpe * thickness)};
-}
-} // namespace
-
+// GX2's own computation (AddrLib, via gfx/latte): the game allocates exactly
+// what this reports, and the texture path detiles with the same tile mode and
+// swizzle (the swizzle stop level written here decides whether
+// GX2Set*Texture folds the bank/pipe swizzle into the address).
 SNX_HLE("gx2", GX2CalcSurfaceSizeAndAlignment) {
     auto* s = hle::ArgPtr<Surface>(cpu, 0);
     if (!s) return;
-    const uint32_t base_fmt = uint32_t(s->format) & 0x3F;
-    const bool bc = base_fmt >= 0x31 && base_fmt <= 0x35;
-    const uint32_t bpe = [&]() -> uint32_t {
-        if (bc) return (base_fmt == 0x31 || base_fmt == 0x34) ? 8 : 16;   // per 4x4 block
-        switch (base_fmt) {
-        case 0x01: return 1;
-        case 0x05: case 0x06: case 0x07: case 0x08: case 0x0A: case 0x0B: return 2;
-        case 0x1D: case 0x1E: case 0x1F: case 0x20: return 8;
-        case 0x22: case 0x23: return 16;
-        default: return 4;
-        }
-    }();
-    if (uint32_t(s->tile_mode) == uint32_t(TileMode::Default)) s->tile_mode = uint32_t(TileMode::Tiled2DThin1);
-    const auto mode = TileMode(uint32_t(s->tile_mode));
-    const bool is3d = uint32_t(s->dim) == 2;   // GX2_SURFACE_DIM_3D: depth shrinks per mip
-    const auto elems = [&](uint32_t px) { return bc ? (px + 3) / 4 : px; };
-
-    const LevelLayout base = LayoutLevel(elems(s->width), elems(s->height), s->depth, bpe, mode);
-    s->pitch = base.pitch;
-    s->image_size = base.bytes;
-    s->alignment = base.base_align;
-
-    // Mips: level 1 starts at the mip pointer; mip_level_offset[0] is where the
-    // mips would follow the image, [n] the offset of level n+1 from level 1.
-    uint32_t mip_total = 0;
-    const uint32_t levels = std::min<uint32_t>(std::max<uint32_t>(1, s->mip_levels), 14);
-    for (uint32_t level = 1; level < levels; ++level) {
-        const LevelLayout l = LayoutLevel(elems(std::max(1u, uint32_t(s->width) >> level)),
-                                          elems(std::max(1u, uint32_t(s->height) >> level)),
-                                          is3d ? std::max(1u, uint32_t(s->depth) >> level) : uint32_t(s->depth), bpe,
-                                          mode);
-        mip_total = AlignUp(mip_total, l.base_align);
-        if (level == 1) s->mip_level_offset[0] = AlignUp(base.bytes, l.base_align);
-        else s->mip_level_offset[level - 1] = mip_total;
-        mip_total += l.bytes;
-    }
-    s->mipmap_size = mip_total;
+    gfx::latte::CalcSurfaceSizeAndAlignment(reinterpret_cast<uint8_t*>(s));
 
     // Bring-up: the game allocates these sizes from its own heaps — log the
     // big ones and a running total.

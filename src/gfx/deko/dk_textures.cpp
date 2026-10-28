@@ -367,8 +367,17 @@ DkResHandle DkRenderer::ResolveTexture(const GpuState& st, bool vertex, const Sh
     const latte::TextureInfo info = latte::DecodeTexture(raw);
     if (!info.valid) return placeholder();
 
+    if (debug_sync_) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "[%s u%u %08x %ux%ux%u fmt %03x dim %u tile %u sw %03x mips %u view %u+%u layers %u+%u] ",
+                      vertex ? "vs" : "ps", t.unit, info.addr, info.width, info.height, info.depth, info.gx2_format,
+                      info.dim, info.tile_mode, info.swizzle, info.mip_levels, info.first_mip, info.num_mips,
+                      info.first_layer, info.num_layers);
+        debug_textures_ += buf;
+    }
     uint32_t image_id = UINT32_MAX;
     if (Surface* rt = FindRenderTarget(info)) {
+        if (debug_sync_) debug_textures_ += "(rt) ";
         latte::TextureInfo view = info;
         view.first_mip = 0;
         view.num_mips = 1;
