@@ -173,6 +173,77 @@ SNX_HLE("nn_act", GetMiiName__Q2_2nn3actFPw) {
     }
     hle::Return(cpu, 0);
 }
+// --- The account's Mii ------------------------------------------------------------
+// FFLStoreData (0x60 bytes) is the 3DS "Ver3" Mii format, little-endian fields
+// even on Wii U (FFL swaps on load), with a CRC16-CCITT (XMODEM) of bytes
+// 0x00..0x5D stored big-endian at 0x5E — FFL rejects the Mii otherwise (sead
+// assert at boot). Values are Mii Maker's default male Mii.
+namespace {
+uint16_t Crc16Ccitt(const uint8_t* p, size_t n) {
+    uint16_t crc = 0;
+    for (size_t i = 0; i < n; ++i) {
+        crc ^= uint16_t(p[i] << 8);
+        for (int b = 0; b < 8; ++b) crc = (crc & 0x8000) ? uint16_t((crc << 1) ^ 0x1021) : uint16_t(crc << 1);
+    }
+    return crc;
+}
+
+void BuildDefaultMii(uint8_t (&d)[0x60]) {
+    std::memset(d, 0, sizeof(d));
+    auto le16 = [&](size_t o, uint32_t v) { d[o] = uint8_t(v); d[o + 1] = uint8_t(v >> 8); };
+    auto le32 = [&](size_t o, uint32_t v) { le16(o, v & 0xFFFF); le16(o + 2, v >> 16); };
+    auto utf16le = [&](size_t o, const char* s) {
+        for (size_t i = 0; i < 10 && s[i]; ++i) le16(o + 2 * i, uint8_t(s[i]));
+    };
+    d[0x00] = 3;                                   // version
+    d[0x01] = 0x01;                                // copyable
+    d[0x03] = 4 << 4;                              // device origin: Wii U
+    std::memcpy(&d[0x04], "SPLATNX0", 8);          // author (system) id
+    // Mii id (big-endian u32): normal | valid | 28-bit creation time; then MAC.
+    const uint32_t id = 0x80000000u | 0x10000000u | 0x0A5B1C2u;
+    d[0x0C] = uint8_t(id >> 24); d[0x0D] = uint8_t(id >> 16); d[0x0E] = uint8_t(id >> 8); d[0x0F] = uint8_t(id);
+    const uint8_t mac[6] = {0x00, 0x1F, 0x32, 0x53, 0x4E, 0x58};
+    std::memcpy(&d[0x10], mac, 6);
+    le16(0x18, 0);                                 // male, no birthday, red, not favourite
+    utf16le(0x1A, "Player");
+    d[0x2E] = 64;                                  // height
+    d[0x2F] = 64;                                  // build
+    d[0x30] = 0;                                   // face type 0, skin 0
+    d[0x31] = 0;                                   // no wrinkles / makeup
+    d[0x32] = 33;                                  // hair type
+    d[0x33] = 1;                                   // hair colour, no flip
+    le32(0x34, 2 | (0 << 6) | (4 << 9) | (3 << 13) | (4 << 16) | (2 << 21) | (12u << 25));   // eyes
+    le32(0x38, 6 | (1 << 5) | (4 << 8) | (3 << 12) | (6 << 16) | (2 << 21) | (10u << 25));  // eyebrows
+    le16(0x3C, 1 | (4 << 5) | (9 << 9));                                                    // nose
+    le16(0x3E, 23 | (0 << 6) | (4 << 9) | (3 << 13));                                       // mouth
+    le16(0x40, 13);                                                                         // mouth y, no mustache
+    le16(0x42, (4 << 6) | (10 << 10));                                                      // no beard
+    le16(0x44, (4 << 7) | (10 << 11));                                                      // no glasses
+    le16(0x46, (4 << 1) | (2 << 5) | (20 << 10));                                           // no mole
+    utf16le(0x48, "Player");                       // creator name
+    const uint16_t crc = Crc16Ccitt(d, 0x5E);
+    d[0x5E] = uint8_t(crc >> 8);
+    d[0x5F] = uint8_t(crc);
+}
+
+void WriteDefaultMii(uint32_t out) {
+    uint8_t d[0x60];
+    BuildDefaultMii(d);
+    std::memcpy(Mem().Ptr<uint8_t>(out), d, sizeof(d));
+}
+} // namespace
+
+// Result GetMii(FFLStoreData* out)
+SNX_HLE("nn_act", GetMii__Q2_2nn3actFP12FFLStoreData) {
+    if (hle::ArgU32(cpu, 0)) WriteDefaultMii(hle::ArgU32(cpu, 0));
+    hle::Return(cpu, 0);
+}
+// Result GetMiiEx(FFLStoreData* out, uint8 slot)
+SNX_HLE("nn_act", GetMiiEx__Q2_2nn3actFP12FFLStoreDataUc) {
+    if (hle::ArgU32(cpu, 0)) WriteDefaultMii(hle::ArgU32(cpu, 0));
+    hle::Return(cpu, 0);
+}
+
 // Result GetUuid(ACTUuid* out) — 16 bytes
 SNX_HLE("nn_act", GetUuid__Q2_2nn3actFP7ACTUuid) {
     if (const uint32_t out = hle::ArgU32(cpu, 0)) std::memcpy(Mem().Ptr<char>(out), "splatoon_nx_uuid", 16);
