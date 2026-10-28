@@ -382,7 +382,7 @@ DkResHandle DkRenderer::ResolveTexture(const GpuState& st, bool vertex, const Sh
         view.first_mip = 0;
         view.num_mips = 1;
         image_id = ImageDescriptor(&rt->image, DkImageType_2D, view, DkImageFormat_None);
-        if (rt_written_) texture_uploads_pending_ = true;   // barrier before sampling it
+        if (rt_written_) rt_read_pending_ = true;   // fragment barrier before sampling it
         ++stats_.rt_textures;
     } else if (Texture* tex = GetTexture(info)) {
         latte::TextureInfo view = info;

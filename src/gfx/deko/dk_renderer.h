@@ -204,8 +204,15 @@ private:
     DkMemBlock descriptor_mem_ = nullptr;
     uint32_t next_image_descriptor_ = kNumPlaceholders, next_sampler_descriptor_ = 2;
     bool descriptors_written_ = false;   // since the last descriptor cache invalidation
-    bool texture_uploads_pending_ = false;
+    bool texture_uploads_pending_ = false;   // copy-engine writes to sample next: full barrier
+    bool rt_read_pending_ = false;           // sampling a render target drawn since the last barrier
     bool rt_written_ = false;            // render targets drawn since the last texture barrier
+    // DkBarrier_Full splits the command list into separate GPFIFO entries,
+    // which pile up in the channel until the queue is flushed; the channel
+    // holds 0x800 (libnx GPFIFO_QUEUE_SIZE), so busy frames are kicked off early.
+    uint32_t full_barriers_since_kick_ = 0;
+    void FullBarrier(uint32_t invalidate);
+    void KickIfManyBarriers();
     uint32_t texture_resets_ = 0;        // ResetTextures count (handles resolved before one are stale)
 
     DkMemBlock texture_mem_ = nullptr;   // detiled guest textures (bump allocated)

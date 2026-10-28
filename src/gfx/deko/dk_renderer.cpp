@@ -212,6 +212,21 @@ void DkRenderer::DebugSync() {
     debug_prev_op_ = debug_op_;
 }
 
+void DkRenderer::FullBarrier(uint32_t invalidate) {
+    dkCmdBufBarrier(cmdbuf_, DkBarrier_Full, invalidate);
+    ++full_barriers_since_kick_;
+}
+
+void DkRenderer::KickIfManyBarriers() {
+    if (full_barriers_since_kick_ < 256) return;
+    // Submit and flush without waiting: the command memory keeps growing in
+    // this frame's half, the GPFIFO entries reach the GPU now.
+    dkQueueSubmitCommands(queue_, dkCmdBufFinishList(cmdbuf_));
+    dkQueueFlush(queue_);
+    BindDescriptorSets();
+    full_barriers_since_kick_ = 0;
+}
+
 void DkRenderer::FlushIfLow() {
     if (cmd_cursor_ + kCmdHeadroom <= cmd_size_ / 2 && upload_cursor_ + kUploadHeadroom <= upload_size_ / 2) return;
     Flush();
@@ -222,6 +237,7 @@ void DkRenderer::Flush() {
     // their state, so nothing has to be replayed.
     dkQueueSubmitCommands(queue_, dkCmdBufFinishList(cmdbuf_));
     dkQueueWaitIdle(queue_);
+    full_barriers_since_kick_ = 0;
     dkCmdBufClear(cmdbuf_);
     cmd_cursor_ = 0;
     upload_cursor_ = 0;
@@ -387,7 +403,7 @@ void DkRenderer::CopySurface(const gx2::Surface& src, uint32_t src_mip, uint32_t
     dkImageViewDefaults(&dv, &d->image);
     const DkImageRect sr = Rect(0, 0, std::min<uint32_t>(src.width, s->width), std::min<uint32_t>(src.height, s->height));
     const DkImageRect dr = Rect(0, 0, std::min<uint32_t>(dst.width, d->width), std::min<uint32_t>(dst.height, d->height));
-    dkCmdBufBarrier(cmdbuf_, DkBarrier_Full, DkInvalidateFlags_Image);
+    FullBarrier(DkInvalidateFlags_Image);
     if (s->format == d->format && sr.width == dr.width && sr.height == dr.height)
         dkCmdBufCopyImage(cmdbuf_, &sv, &sr, &dv, &dr, 0);
     else if (!depth)
@@ -475,6 +491,7 @@ void DkRenderer::SwapScanBuffers() {
     fence_pending_[frame_slot_] = true;
     dkQueueSubmitCommands(queue_, dkCmdBufFinishList(cmdbuf_));
     dkQueuePresentImage(queue_, swapchain_, slot);
+    full_barriers_since_kick_ = 0;
 
     frame_slot_ ^= 1;
     in_frame_ = false;
@@ -796,6 +813,7 @@ void DkRenderer::Draw(const GpuState& st, const DrawCall& d, const FetchLayout* 
         return;
     }
     FlushIfLow();
+    KickIfManyBarriers();
     const CachedShader vs = shaders_->Find(ShaderStage::Vertex, ids.vertex, regs);
     const CachedShader ps = shaders_->Find(ShaderStage::Pixel, ids.pixel, regs);
     auto program = [&](uint32_t start_reg) {
@@ -836,10 +854,14 @@ void DkRenderer::Draw(const GpuState& st, const DrawCall& d, const FetchLayout* 
         if (resets == texture_resets_) break;   // handles from before a reset are stale
     }
     if (texture_uploads_pending_) {
-        // New texture data (copy engine) or render targets drawn since the
-        // last barrier: finish them before sampling.
-        dkCmdBufBarrier(cmdbuf_, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
-        texture_uploads_pending_ = descriptors_written_ = rt_written_ = false;
+        // New texture data from the copy engine: finish it before sampling.
+        FullBarrier(DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
+        texture_uploads_pending_ = rt_read_pending_ = descriptors_written_ = rt_written_ = false;
+    } else if (rt_read_pending_) {
+        // Render-to-texture: the fragments drawn so far must land first.
+        dkCmdBufBarrier(cmdbuf_, DkBarrier_Fragments,
+                        DkInvalidateFlags_Image | (descriptors_written_ ? DkInvalidateFlags_Descriptors : 0));
+        rt_read_pending_ = descriptors_written_ = rt_written_ = false;
     } else if (descriptors_written_) {
         dkCmdBufBarrier(cmdbuf_, DkBarrier_None, DkInvalidateFlags_Descriptors);
         descriptors_written_ = false;
