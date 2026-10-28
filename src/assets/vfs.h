@@ -41,6 +41,10 @@ public:
     [[nodiscard]] virtual std::unique_ptr<VfsFile> Open(std::string_view relative, bool write) = 0;
     [[nodiscard]] virtual bool Exists(std::string_view relative) = 0;
     [[nodiscard]] virtual std::vector<std::string> ListDir(std::string_view relative) = 0;
+    [[nodiscard]] virtual bool IsDir(std::string_view relative) = 0;
+    // Writable backends only.
+    virtual bool MakeDir(std::string_view /*relative*/) { return false; }
+    virtual bool Remove(std::string_view /*relative*/) { return false; }
 };
 
 [[nodiscard]] std::unique_ptr<VfsBackend> MakeHostDirBackend(std::string root, bool writable);
@@ -53,6 +57,11 @@ public:
 
     [[nodiscard]] std::unique_ptr<VfsFile> Open(std::string_view cafe_path, bool write = false);
     [[nodiscard]] bool Exists(std::string_view cafe_path);
+    [[nodiscard]] bool IsDir(std::string_view cafe_path);
+    /// Entry names, merged across the mounts that cover the path.
+    [[nodiscard]] std::vector<std::string> ListDir(std::string_view cafe_path);
+    bool MakeDir(std::string_view cafe_path);   // with parents
+    bool Remove(std::string_view cafe_path);    // file or directory tree
     [[nodiscard]] std::optional<std::vector<uint8_t>> ReadAll(std::string_view cafe_path);
 
     /// Normalise a guest path: collapses "//", "/./", "/../" and rejects

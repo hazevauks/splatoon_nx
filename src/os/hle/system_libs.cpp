@@ -156,6 +156,25 @@ SNX_HLE("coreinit", UCReadSysConfig) {
     hle::Return(cpu, 0);
 }
 
+// --- nn_fp: friend service, offline ----------------------------------------------
+// nn::Result LoginAsync(void (*callback)(nn::Result, void*), void* param)
+// Splatoon waits on an event its callback signals, so the request must
+// complete. Offline, Cemu completes it at once with success (anything else
+// soft-locks Splatoon); the callback runs here, before the game waits.
+namespace {
+void CompleteFpAsync(GuestCPU* cpu) {
+    const uint32_t callback = hle::ArgU32(cpu, 0), param = hle::ArgU32(cpu, 1);
+    if (callback) {
+        cpu->r[3] = 0;   // nn::Result success
+        cpu->r[4] = param;
+        hle::CallGuest(cpu, callback);
+    }
+    hle::Return(cpu, 0);
+}
+} // namespace
+SNX_HLE("nn_fp", LoginAsync__Q2_2nn2fpFPFQ2_2nn6ResultPv_vPv) { CompleteFpAsync(cpu); }
+SNX_HLE("nn_fp", RegisterAccountAsync__Q2_2nn2fpFPFQ2_2nn6ResultPv_vPv) { CompleteFpAsync(cpu); }
+
 // --- nn_act: one local, offline account in slot 1 --------------------------------
 // nn::Result success is 0. Network-account queries report "no NNID".
 namespace {

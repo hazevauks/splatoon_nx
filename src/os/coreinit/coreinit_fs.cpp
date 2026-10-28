@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-// coreinit FS client API -> splatnx::assets::Vfs.
+// coreinit FS client API (and nn_save, which is FS on /vol/save) ->
+// splatnx::assets::Vfs.
 //
 // Only the synchronous calls Gambit.rpx imports are implemented (rpx_info
 // --imports). Command blocks / clients are opaque tokens; every call
@@ -10,6 +11,7 @@
 #include "os/hle/hle.h"
 #include "os/memory/guest_memory.h"
 
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -22,13 +24,13 @@ namespace splatnx::os {
 namespace {
 
 enum FSStatus : int32_t {
-    kFsOk = 0, kFsEnd = -2, kFsNotFound = -6, kFsNotFile = -7, kFsNotDir = -8, kFsAccessError = -9,
-    kFsUnsupported = -14,
+    kFsOk = 0, kFsEnd = -2, kFsAlreadyExists = -5, kFsNotFound = -6, kFsNotFile = -7, kFsNotDir = -8,
+    kFsAccessError = -9, kFsUnsupported = -14,
 };
 
-constexpr uint32_t kStatDirectory = 0x80000000u;
+constexpr uint32_t kStatDirectory = 0x80000000u, kStatFile = 0x01000000u;
 constexpr size_t kFsStatSize = 0x64;
-constexpr size_t kFsDirEntrySize = 0x164;
+constexpr size_t kFsDirEntryNameSize = 256;   // FSDirEntry: FSStat, then the name
 
 struct OpenFile {
     std::unique_ptr<assets::VfsFile> file;
@@ -64,10 +66,69 @@ void WriteStat(uint32_t stat_addr, bool is_dir, uint64_t size) {
     uint8_t* p = Mem().Ptr<uint8_t>(stat_addr);
     if (!p) return;
     std::memset(p, 0, kFsStatSize);
-    store_be<uint32_t>(p + 0x00, is_dir ? kStatDirectory : 0);
+    store_be<uint32_t>(p + 0x00, is_dir ? kStatDirectory : kStatFile);
     store_be<uint32_t>(p + 0x04, 0x666);           // mode
     store_be<uint32_t>(p + 0x10, uint32_t(size));  // size
     store_be<uint32_t>(p + 0x14, uint32_t(size));  // alloc size
+}
+
+// --- Path-level operations shared by FS* and SAVE* -------------------------
+int32_t OpenFileAt(const std::string& path, const char* mode, uint32_t out_handle) {
+    auto& fs = Fs();
+    if (!fs.vfs) return kFsNotFound;
+    const bool truncate = mode && std::strchr(mode, 'w');
+    const bool append = mode && std::strchr(mode, 'a');
+    const bool write = truncate || append || (mode && std::strchr(mode, '+'));
+    if (fs.vfs->IsDir(path)) return kFsNotFile;
+    if (truncate) fs.vfs->Remove(path);
+    auto file = fs.vfs->Open(path, write);
+    if (!file) {
+        SNX_INFO("fs", "open failed: %s (%s)", path.c_str(), mode ? mode : "?");
+        return kFsNotFound;
+    }
+    std::lock_guard lock(fs.mutex);
+    const uint32_t handle = fs.next_handle++;
+    const uint64_t pos = append ? file->Size() : 0;
+    fs.files[handle] = OpenFile{std::move(file), pos};
+    Mem().Write<uint32_t>(out_handle, handle);
+    SNX_TRACE("fs", "open %s -> %u", path.c_str(), handle);
+    return kFsOk;
+}
+
+int32_t GetStatAt(const std::string& path, uint32_t stat_addr) {
+    auto& fs = Fs();
+    if (!fs.vfs || !fs.vfs->Exists(path)) return kFsNotFound;
+    if (fs.vfs->IsDir(path)) {
+        WriteStat(stat_addr, true, 0);
+        return kFsOk;
+    }
+    auto f = fs.vfs->Open(path);
+    WriteStat(stat_addr, false, f ? f->Size() : 0);
+    return kFsOk;
+}
+
+int32_t OpenDirAt(const std::string& path, uint32_t out_handle) {
+    auto& fs = Fs();
+    if (!fs.vfs || !fs.vfs->Exists(path)) return kFsNotFound;
+    if (!fs.vfs->IsDir(path)) return kFsNotDir;
+    std::lock_guard lock(fs.mutex);
+    const uint32_t handle = fs.next_handle++;
+    fs.dirs[handle] = OpenDir{fs.vfs->ListDir(path), path, 0};
+    Mem().Write<uint32_t>(out_handle, handle);
+    return kFsOk;
+}
+
+int32_t MakeDirAt(const std::string& path) {
+    auto& fs = Fs();
+    if (!fs.vfs) return kFsAccessError;
+    if (fs.vfs->Exists(path)) return kFsAlreadyExists;
+    return fs.vfs->MakeDir(path) ? kFsOk : kFsAccessError;
+}
+
+int32_t RemoveAt(const std::string& path) {
+    auto& fs = Fs();
+    if (!fs.vfs || !fs.vfs->Exists(path)) return kFsNotFound;
+    return fs.vfs->Remove(path) ? kFsOk : kFsAccessError;
 }
 
 } // namespace
@@ -88,22 +149,8 @@ SNX_HLE("coreinit", FSFlushQuota) { hle::Return(cpu, kFsOk); }
 
 // FSStatus FSOpenFile(client, block, const char* path, const char* mode, FSFileHandle* out, mask)
 SNX_HLE("coreinit", FSOpenFile) {
-    auto& fs = Fs();
-    const std::string path = Resolve(hle::ArgPtr<const char>(cpu, 2));
-    const char* mode = hle::ArgPtr<const char>(cpu, 3);
-    const bool write = mode && (std::strchr(mode, 'w') || std::strchr(mode, 'a') || std::strchr(mode, '+'));
-    auto file = fs.vfs ? fs.vfs->Open(path, write) : nullptr;
-    if (!file) {
-        SNX_INFO("fs", "open failed: %s (%s)", path.c_str(), mode ? mode : "?");
-        hle::Return(cpu, uint32_t(kFsNotFound));
-        return;
-    }
-    std::lock_guard lock(fs.mutex);
-    const uint32_t handle = fs.next_handle++;
-    fs.files[handle] = OpenFile{std::move(file), 0};
-    Mem().Write<uint32_t>(hle::ArgU32(cpu, 4), handle);
-    SNX_TRACE("fs", "open %s -> %u", path.c_str(), handle);
-    hle::Return(cpu, kFsOk);
+    hle::Return(cpu, uint32_t(OpenFileAt(Resolve(hle::ArgPtr<const char>(cpu, 2)), hle::ArgPtr<const char>(cpu, 3),
+                                         hle::ArgU32(cpu, 4))));
 }
 
 SNX_HLE("coreinit", FSCloseFile) {
@@ -181,25 +228,51 @@ SNX_HLE("coreinit", FSGetStatFile) {
     hle::Return(cpu, kFsOk);
 }
 
+// FSStatus FSGetStat(client, block, const char* path, FSStat* out, mask)
 SNX_HLE("coreinit", FSGetStat) {
+    hle::Return(cpu, uint32_t(GetStatAt(Resolve(hle::ArgPtr<const char>(cpu, 2)), hle::ArgU32(cpu, 3))));
+}
+
+// FSStatus FSOpenDir(client, block, const char* path, FSDirHandle* out, mask)
+SNX_HLE("coreinit", FSOpenDir) {
+    hle::Return(cpu, uint32_t(OpenDirAt(Resolve(hle::ArgPtr<const char>(cpu, 2)), hle::ArgU32(cpu, 3))));
+}
+
+// FSStatus FSReadDir(client, block, FSDirHandle, FSDirEntry* out, mask)
+SNX_HLE("coreinit", FSReadDir) {
     auto& fs = Fs();
-    const std::string path = Resolve(hle::ArgPtr<const char>(cpu, 2));
-    if (!fs.vfs || !fs.vfs->Exists(path)) {
-        hle::Return(cpu, uint32_t(kFsNotFound));
-        return;
+    std::string path, name;
+    {
+        std::lock_guard lock(fs.mutex);
+        auto it = fs.dirs.find(hle::ArgU32(cpu, 2));
+        if (it == fs.dirs.end()) {
+            hle::Return(cpu, uint32_t(kFsNotFound));
+            return;
+        }
+        OpenDir& d = it->second;
+        if (d.next >= d.entries.size()) {
+            hle::Return(cpu, uint32_t(kFsEnd));
+            return;
+        }
+        name = d.entries[d.next++];
+        path = d.path + "/" + name;
     }
-    auto f = fs.vfs->Open(path);
-    WriteStat(hle::ArgU32(cpu, 3), !f, f ? f->Size() : 0);
+    const uint32_t entry = hle::ArgU32(cpu, 3);
+    GetStatAt(path, entry);
+    char* out_name = Mem().Ptr<char>(entry + kFsStatSize);
+    std::snprintf(out_name, kFsDirEntryNameSize, "%s", name.c_str());
     hle::Return(cpu, kFsOk);
 }
 
-// TODO: directory iteration (VfsBackend::ListDir, merged across overlay
-// mounts). Splatoon only enumerates save data folders, so this can wait for
-// the nn_save implementation.
-SNX_HLE("coreinit", FSOpenDir) { hle::Return(cpu, uint32_t(kFsUnsupported)); }
-SNX_HLE("coreinit", FSReadDir) { hle::Return(cpu, uint32_t(kFsEnd)); }
-SNX_HLE("coreinit", FSCloseDir) { hle::Return(cpu, kFsOk); }
-SNX_HLE("coreinit", FSMakeDir) { hle::Return(cpu, kFsOk); }
+SNX_HLE("coreinit", FSCloseDir) {
+    auto& fs = Fs();
+    std::lock_guard lock(fs.mutex);
+    fs.dirs.erase(hle::ArgU32(cpu, 2));
+    hle::Return(cpu, kFsOk);
+}
+
+// FSStatus FSMakeDir(client, block, const char* path, mask)
+SNX_HLE("coreinit", FSMakeDir) { hle::Return(cpu, uint32_t(MakeDirAt(Resolve(hle::ArgPtr<const char>(cpu, 2))))); }
 
 SNX_HLE("coreinit", FSGetCwd) {
     auto& fs = Fs();
@@ -211,5 +284,62 @@ SNX_HLE("coreinit", FSGetCwd) {
     }
     hle::Return(cpu, kFsOk);
 }
+
+// --- nn_save -------------------------------------------------------------------
+// Save data lives at /vol/save/<persistent id>/ per account, /vol/save/common/
+// for slot 0xFF (Cemu's layout). The only account is slot 1; its persistent id
+// is the first one the system assigns, 0x80000001. The SAVE* calls take
+// (client, block, uint8 slot, ...) and otherwise mirror their FS* versions.
+namespace {
+std::string SavePath(uint32_t slot, const char* path) {
+    char dir[32];
+    if ((slot & 0xFF) == 0xFF) std::snprintf(dir, sizeof(dir), "/vol/save/common");
+    else std::snprintf(dir, sizeof(dir), "/vol/save/%08x", 0x80000000u | (slot & 0xFF));
+    return std::string(dir) + "/" + (path ? path : "");
+}
+} // namespace
+
+SNX_HLE("nn_save", SAVEShutdown) {}
+// SAVEStatus SAVEInitSaveDir(uint8 slot)
+SNX_HLE("nn_save", SAVEInitSaveDir) {
+    const std::string dir = SavePath(hle::ArgU32(cpu, 0), "");
+    if (Fs().vfs) Fs().vfs->MakeDir(dir);
+    SNX_INFO("save", "save dir %s", dir.c_str());
+    hle::Return(cpu, kFsOk);
+}
+// SAVEStatus SAVEGetStat(client, block, slot, const char* path, FSStat* out, mask)
+SNX_HLE("nn_save", SAVEGetStat) {
+    const std::string path = SavePath(hle::ArgU32(cpu, 2), hle::ArgPtr<const char>(cpu, 3));
+    const int32_t r = GetStatAt(path, hle::ArgU32(cpu, 4));
+    SNX_INFO("save", "stat %s -> %d", path.c_str(), r);
+    hle::Return(cpu, uint32_t(r));
+}
+// SAVEStatus SAVEOpenFile(client, block, slot, const char* path, const char* mode, FSFileHandle* out, mask)
+SNX_HLE("nn_save", SAVEOpenFile) {
+    const std::string path = SavePath(hle::ArgU32(cpu, 2), hle::ArgPtr<const char>(cpu, 3));
+    const char* mode = hle::ArgPtr<const char>(cpu, 4);
+    const int32_t r = OpenFileAt(path, mode, hle::ArgU32(cpu, 5));
+    SNX_INFO("save", "open %s (%s) -> %d", path.c_str(), mode ? mode : "?", r);
+    hle::Return(cpu, uint32_t(r));
+}
+// SAVEStatus SAVEOpenDir(client, block, slot, const char* path, FSDirHandle* out, mask)
+SNX_HLE("nn_save", SAVEOpenDir) {
+    const std::string path = SavePath(hle::ArgU32(cpu, 2), hle::ArgPtr<const char>(cpu, 3));
+    hle::Return(cpu, uint32_t(OpenDirAt(path, hle::ArgU32(cpu, 4))));
+}
+// SAVEStatus SAVEMakeDir(client, block, slot, const char* path, mask)
+SNX_HLE("nn_save", SAVEMakeDir) {
+    const std::string path = SavePath(hle::ArgU32(cpu, 2), hle::ArgPtr<const char>(cpu, 3));
+    const int32_t r = MakeDirAt(path);
+    SNX_INFO("save", "mkdir %s -> %d", path.c_str(), r);
+    hle::Return(cpu, uint32_t(r));
+}
+// SAVEStatus SAVERemove(client, block, slot, const char* path, mask)
+SNX_HLE("nn_save", SAVERemove) {
+    const std::string path = SavePath(hle::ArgU32(cpu, 2), hle::ArgPtr<const char>(cpu, 3));
+    hle::Return(cpu, uint32_t(RemoveAt(path)));
+}
+// SAVEStatus SAVEFlushQuota(client, block, slot, mask): writes go straight to the SD card.
+SNX_HLE("nn_save", SAVEFlushQuota) { hle::Return(cpu, kFsOk); }
 
 } // namespace splatnx::os

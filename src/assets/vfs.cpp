@@ -68,6 +68,25 @@ public:
         return out;
     }
 
+    bool IsDir(std::string_view relative) override {
+        std::error_code ec;
+        return fs::is_directory(fs::path(root_) / fs::path(std::string(relative)), ec);
+    }
+
+    bool MakeDir(std::string_view relative) override {
+        if (!writable_) return false;
+        std::error_code ec;
+        const fs::path p = fs::path(root_) / fs::path(std::string(relative));
+        fs::create_directories(p, ec);
+        return fs::is_directory(p, ec);
+    }
+
+    bool Remove(std::string_view relative) override {
+        if (!writable_ || relative.empty()) return false;
+        std::error_code ec;
+        return fs::remove_all(fs::path(root_) / fs::path(std::string(relative)), ec) > 0 && !ec;
+    }
+
 private:
     std::string root_;
     bool writable_;
@@ -106,6 +125,11 @@ public:
         std::vector<std::string> out;
         for (auto& e : za_->List(za_->Lookup(Join(relative)))) out.push_back(std::move(e.name));
         return out;
+    }
+
+    bool IsDir(std::string_view relative) override {
+        const auto node = za_->Lookup(Join(relative));
+        return node != ZArchive::kInvalidNode && !za_->IsFile(node);
     }
 
 private:
@@ -187,6 +211,35 @@ bool Vfs::Exists(std::string_view cafe_path) {
         if (backend->Exists(rel)) return true;
     }
     return false;
+}
+
+bool Vfs::IsDir(std::string_view cafe_path) {
+    for (auto& [backend, rel] : Resolve(cafe_path)) {
+        if (backend->IsDir(rel)) return true;
+    }
+    return false;
+}
+
+std::vector<std::string> Vfs::ListDir(std::string_view cafe_path) {
+    std::vector<std::string> out;
+    for (auto& [backend, rel] : Resolve(cafe_path)) {
+        for (auto& name : backend->ListDir(rel))
+            if (std::find(out.begin(), out.end(), name) == out.end()) out.push_back(std::move(name));
+    }
+    return out;
+}
+
+bool Vfs::MakeDir(std::string_view cafe_path) {
+    for (auto& [backend, rel] : Resolve(cafe_path)) {
+        if (backend->MakeDir(rel)) return true;
+    }
+    return false;
+}
+
+bool Vfs::Remove(std::string_view cafe_path) {
+    bool removed = false;
+    for (auto& [backend, rel] : Resolve(cafe_path)) removed |= backend->Remove(rel);
+    return removed;
 }
 
 std::optional<std::vector<uint8_t>> Vfs::ReadAll(std::string_view cafe_path) {
