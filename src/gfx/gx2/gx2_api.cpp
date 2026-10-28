@@ -93,16 +93,40 @@ SNX_HLE("gx2", GX2Shutdown) {}
 SNX_HLE("gx2", GX2TempGetGPUVersion) { hle::Return(cpu, 2); }
 
 // void GX2CalcTVSize(GX2TVRenderMode, GX2SurfaceFormat, GX2BufferingMode, uint32* size, BOOL* scaleNeeded)
+// Scan buffer sizes. Contents are never read back, but the game allocates
+// exactly this from its own fixed-size heaps, so it must not be oversized
+// (a flat 1920x1080 answer used to starve later heaps at boot).
+namespace {
+uint32_t ScanBufferSize(uint32_t width, uint32_t height, uint32_t format, uint32_t buffering) {
+    const uint32_t base = format & 0x3F;
+    const uint32_t bpp = (base == 0x1F || base == 0x20) ? 8 : 4;   // FP16 x4 / 16-bit x4, else 32-bit
+    const uint32_t buffers = buffering == 4 ? 3 : std::max(1u, buffering);   // GX2_BUFFERING_{SINGLE=1,DOUBLE=2,TRIPLE=4}
+    const uint32_t pitch = (width + 127) & ~127u;                            // 2D macro-tile pitch at 32 bpp
+    return pitch * ((height + 15) & ~15u) * bpp * buffers;
+}
+} // namespace
+
+// void GX2CalcTVSize(GX2TVRenderMode, GX2SurfaceFormat, GX2BufferingMode, uint32* size, BOOL* scaleNeeded)
 SNX_HLE("gx2", GX2CalcTVSize) {
-    // Generous: 1920x1080x4 per buffer x buffering mode. Contents are never
-    // read back; the size only has to satisfy the game's allocator.
-    const uint32_t buffering = hle::ArgU32(cpu, 2);
-    Mem().Write<uint32_t>(hle::ArgU32(cpu, 3), 1920 * 1080 * 4 * (buffering ? buffering : 2));
+    uint32_t w = 1280, h = 720;
+    switch (hle::ArgU32(cpu, 0)) {
+    case 1: w = 640; h = 480; break;    // 480p 4:3
+    case 2: w = 854; h = 480; break;    // 480p 16:9
+    case 3: w = 1280; h = 720; break;   // 720p
+    case 5: w = 1920; h = 1080; break;  // 1080p
+    default: break;
+    }
+    const uint32_t size = ScanBufferSize(w, h, hle::ArgU32(cpu, 1), hle::ArgU32(cpu, 2));
+    SNX_INFO("gx2", "GX2CalcTVSize(mode %u, fmt 0x%x, buffering %u) -> %u bytes", hle::ArgU32(cpu, 0),
+             hle::ArgU32(cpu, 1), hle::ArgU32(cpu, 2), size);
+    Mem().Write<uint32_t>(hle::ArgU32(cpu, 3), size);
     if (hle::ArgU32(cpu, 4)) Mem().Write<uint32_t>(hle::ArgU32(cpu, 4), 0);
 }
 SNX_HLE("gx2", GX2CalcDRCSize) {
-    const uint32_t buffering = hle::ArgU32(cpu, 2);
-    Mem().Write<uint32_t>(hle::ArgU32(cpu, 3), 854 * 480 * 4 * (buffering ? buffering : 2));
+    const uint32_t size = ScanBufferSize(854, 480, hle::ArgU32(cpu, 1), hle::ArgU32(cpu, 2));
+    SNX_INFO("gx2", "GX2CalcDRCSize(fmt 0x%x, buffering %u) -> %u bytes", hle::ArgU32(cpu, 1), hle::ArgU32(cpu, 2),
+             size);
+    Mem().Write<uint32_t>(hle::ArgU32(cpu, 3), size);
     if (hle::ArgU32(cpu, 4)) Mem().Write<uint32_t>(hle::ArgU32(cpu, 4), 0);
 }
 SNX_HLE("gx2", GX2SetTVBuffer) { Ctx().tv_buffer = hle::ArgU32(cpu, 0); }
@@ -757,18 +781,65 @@ SNX_HLE("gx2", GX2QueryGetOcclusionResult) {
 }
 
 // void GX2CalcSurfaceSizeAndAlignment(GX2Surface*)
-// Conservative stand-in for AddrLib: pads to 64x64 macro tiles. Over-sized
-// allocations are harmless (render targets live in GPU memory on Switch);
-// what matters is that sizes we report and sizes we later read agree.
+// AddrLib-style sizing for Latte (R600 family: 2 pipes, 4 banks, 256-byte pipe
+// interleave). Not bit-exact AddrLib, but it follows its rules — 8x8 micro
+// tiles, 2D macro tiles, 2D levels degrading to 1D when smaller than a macro
+// tile — because the game allocates exactly what we report from fixed-size
+// heaps: padding every surface to 64x64 blocks used to exhaust them
+// (MiiverseMgr's heap at boot).
 // TODO: port AddrLib's R600 path for bit-exact sizes (needed for GX2CopySurface
 // into game-allocated memory and for textures created at runtime).
+namespace {
+constexpr uint32_t kPipes = 2, kBanks = 4, kPipeInterleave = 256;
+
+uint32_t AlignUp(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
+
+bool IsLinear(TileMode m) { return m == TileMode::LinearAligned || m == TileMode::LinearSpecial; }
+bool Is1D(TileMode m) { return m == TileMode::Tiled1DThin1 || m == TileMode::Tiled1DThick; }
+bool IsThick(TileMode m) {
+    return m == TileMode::Tiled1DThick || m == TileMode::Tiled2DThick || m == TileMode::Tiled2BThick ||
+           m == TileMode::Tiled3DThick || m == TileMode::Tiled3BThick;
+}
+
+struct LevelLayout {
+    uint32_t pitch, height, slices;   // in elements (4x4 blocks for BC)
+    uint32_t bytes, base_align;
+};
+
+LevelLayout LayoutLevel(uint32_t w, uint32_t h, uint32_t slices, uint32_t bpe, TileMode mode) {
+    w = std::max(1u, w);
+    h = std::max(1u, h);
+    const uint32_t thickness = IsThick(mode) ? 4 : 1;
+    slices = AlignUp(std::max(1u, slices), thickness);
+    if (IsLinear(mode)) {
+        const uint32_t pitch = AlignUp(w, std::max(64u, kPipeInterleave / bpe));
+        return {pitch, h, slices, pitch * h * slices * bpe, kPipeInterleave};
+    }
+    if (!Is1D(mode)) {
+        // 2D/2B/3D/3B: macro tile = (8*banks) x (8*pipes) micro... widened so a
+        // macro-tile row spans the pipe interleave; base alignment = one macro tile.
+        const uint32_t pitch_align = 8 * kBanks * std::max(1u, kPipeInterleave / (bpe * 8 * thickness) / kPipes);
+        const uint32_t height_align = 8 * kPipes;
+        if (w >= pitch_align && h >= height_align) {
+            const uint32_t pitch = AlignUp(w, pitch_align), height = AlignUp(h, height_align);
+            return {pitch, height, slices, pitch * height * slices * bpe, pitch_align * height_align * bpe * thickness};
+        }
+        // Too small for a macro tile: AddrLib degrades the level to 1D.
+    }
+    const uint32_t pitch_align = std::max(8u, kPipeInterleave / (bpe * 8 * thickness));
+    const uint32_t pitch = AlignUp(w, pitch_align), height = AlignUp(h, 8);
+    return {pitch, height, slices, pitch * height * slices * bpe, std::max(kPipeInterleave, 64 * bpe * thickness)};
+}
+} // namespace
+
 SNX_HLE("gx2", GX2CalcSurfaceSizeAndAlignment) {
     auto* s = hle::ArgPtr<Surface>(cpu, 0);
     if (!s) return;
-    const auto info_bytes = [&]() -> uint32_t {
-        const uint32_t base = uint32_t(s->format) & 0x3F;
-        if (base >= 0x31 && base <= 0x35) return (base == 0x31 || base == 0x34) ? 8 : 16;   // per 4x4 block
-        switch (base) {
+    const uint32_t base_fmt = uint32_t(s->format) & 0x3F;
+    const bool bc = base_fmt >= 0x31 && base_fmt <= 0x35;
+    const uint32_t bpe = [&]() -> uint32_t {
+        if (bc) return (base_fmt == 0x31 || base_fmt == 0x34) ? 8 : 16;   // per 4x4 block
+        switch (base_fmt) {
         case 0x01: return 1;
         case 0x05: case 0x06: case 0x07: case 0x08: case 0x0A: case 0x0B: return 2;
         case 0x1D: case 0x1E: case 0x1F: case 0x20: return 8;
@@ -776,36 +847,41 @@ SNX_HLE("gx2", GX2CalcSurfaceSizeAndAlignment) {
         default: return 4;
         }
     }();
-    const bool bc = ((uint32_t(s->format) & 0x3F) >= 0x31);
-    const uint32_t w = bc ? (uint32_t(s->width) + 3) / 4 : uint32_t(s->width);
-    const uint32_t h = bc ? (uint32_t(s->height) + 3) / 4 : uint32_t(s->height);
-    const bool linear = uint32_t(s->tile_mode) == uint32_t(TileMode::LinearAligned) ||
-                        uint32_t(s->tile_mode) == uint32_t(TileMode::LinearSpecial);
-    const uint32_t align_px = linear ? 64 : 64;
-    const uint32_t pitch = (w + align_px - 1) & ~(align_px - 1);
-    const uint32_t height = (h + 63) & ~63u;
-    const uint32_t depth = std::max<uint32_t>(1, s->depth);
-    s->pitch = bc ? pitch * 4 : pitch;
-    s->image_size = pitch * height * info_bytes * depth;
-    s->alignment = 0x2000;
     if (uint32_t(s->tile_mode) == uint32_t(TileMode::Default)) s->tile_mode = uint32_t(TileMode::Tiled2DThin1);
-    // Mip chain: each level a quarter, rounded up to the alignment.
+    const auto mode = TileMode(uint32_t(s->tile_mode));
+    const bool is3d = uint32_t(s->dim) == 2;   // GX2_SURFACE_DIM_3D: depth shrinks per mip
+    const auto elems = [&](uint32_t px) { return bc ? (px + 3) / 4 : px; };
+
+    const LevelLayout base = LayoutLevel(elems(s->width), elems(s->height), s->depth, bpe, mode);
+    s->pitch = base.pitch;
+    s->image_size = base.bytes;
+    s->alignment = base.base_align;
+
+    // Mips: level 1 starts at the mip pointer; mip_level_offset[0] is where the
+    // mips would follow the image, [n] the offset of level n+1 from level 1.
     uint32_t mip_total = 0;
-    for (uint32_t level = 1; level < std::min<uint32_t>(s->mip_levels, 14); ++level) {
-        const uint32_t lw = std::max<uint32_t>(1, pitch >> level), lh = std::max<uint32_t>(1, height >> level);
-        s->mip_level_offset[level - 1] = mip_total;
-        mip_total += ((lw * lh * info_bytes * depth) + 0x1FFF) & ~0x1FFFu;
+    const uint32_t levels = std::min<uint32_t>(std::max<uint32_t>(1, s->mip_levels), 14);
+    for (uint32_t level = 1; level < levels; ++level) {
+        const LevelLayout l = LayoutLevel(elems(std::max(1u, uint32_t(s->width) >> level)),
+                                          elems(std::max(1u, uint32_t(s->height) >> level)),
+                                          is3d ? std::max(1u, uint32_t(s->depth) >> level) : uint32_t(s->depth), bpe,
+                                          mode);
+        mip_total = AlignUp(mip_total, l.base_align);
+        if (level == 1) s->mip_level_offset[0] = AlignUp(base.bytes, l.base_align);
+        else s->mip_level_offset[level - 1] = mip_total;
+        mip_total += l.bytes;
     }
     s->mipmap_size = mip_total;
-    // Bring-up: these sizes come from a conservative stand-in and the game
-    // allocates them from its own heaps — log the big ones and a running total.
+
+    // Bring-up: the game allocates these sizes from its own heaps — log the
+    // big ones and a running total.
     static std::atomic<uint64_t> total{0};
     const uint64_t bytes = uint64_t(s->image_size) + s->mipmap_size;
     const uint64_t sum = total.fetch_add(bytes) + bytes;
     if (bytes >= 0x100000)
         SNX_INFO("gx2", "surface %ux%ux%u fmt 0x%x tile %u mips %u -> %u + %u bytes (total %llu KiB, lr=0x%08x)",
-                 uint32_t(s->width), uint32_t(s->height), depth, uint32_t(s->format), uint32_t(s->tile_mode),
-                 uint32_t(s->mip_levels), uint32_t(s->image_size), uint32_t(s->mipmap_size),
+                 uint32_t(s->width), uint32_t(s->height), uint32_t(s->depth), uint32_t(s->format),
+                 uint32_t(s->tile_mode), uint32_t(s->mip_levels), uint32_t(s->image_size), uint32_t(s->mipmap_size),
                  static_cast<unsigned long long>(sum >> 10), cpu->lr);
 }
 
