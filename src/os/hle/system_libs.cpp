@@ -5,6 +5,7 @@
 // nlibcurl) are intentionally left to the logging stub, which returns 0;
 // where 0 means "success" in a way that leads the game into network code
 // paths, add explicit failures here as they show up in the log.
+#include "common/log.h"
 #include "os/hle/hle.h"
 #include "os/memory/guest_memory.h"
 
@@ -269,9 +270,9 @@ SNX_HLE("coreinit", OSSetExceptionCallbackEx) { hle::Return(cpu, 0); }
 SNX_HLE("nn_save", SAVEInit) { hle::Return(cpu, 0); }
 
 // SAVEStatus SAVEGetShared{DataTitle,SaveData}Path(uint64 titleId, const char* dir, char* buf, uint32 size)
-// Paths into other titles' storage (system shared data). Nothing is mounted
-// there, so the game's later FSOpen* calls fail with "not found", as on a
-// console without that title.
+// Paths into other titles' storage (system shared data). /vol/storage_mlc01
+// maps to sdmc:/switch/splatoon_nx/mlc01 (Cemu layout); titles not copied
+// there fail FSOpen* with "not found", as on a console without them.
 namespace {
 void SharedPath(GuestCPU* cpu, const char* fmt) {
     const uint64_t title = hle::ArgU64(cpu, 0);
@@ -283,6 +284,7 @@ void SharedPath(GuestCPU* cpu, const char* fmt) {
         return;
     }
     std::snprintf(Mem().Ptr<char>(buf), size, fmt, uint32_t(title >> 32), uint32_t(title), dir ? dir : "");
+    SNX_INFO("save", "shared path -> %s", Mem().Ptr<const char>(buf));
     hle::Return(cpu, 0);
 }
 } // namespace

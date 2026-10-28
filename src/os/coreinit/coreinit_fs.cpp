@@ -94,7 +94,7 @@ SNX_HLE("coreinit", FSOpenFile) {
     const bool write = mode && (std::strchr(mode, 'w') || std::strchr(mode, 'a') || std::strchr(mode, '+'));
     auto file = fs.vfs ? fs.vfs->Open(path, write) : nullptr;
     if (!file) {
-        SNX_DEBUG("fs", "open failed: %s (%s)", path.c_str(), mode ? mode : "?");
+        SNX_INFO("fs", "open failed: %s (%s)", path.c_str(), mode ? mode : "?");
         hle::Return(cpu, uint32_t(kFsNotFound));
         return;
     }
