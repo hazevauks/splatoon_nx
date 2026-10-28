@@ -230,9 +230,22 @@ DEVKITPRO=/c/msys64/opt/devkitpro bash tools/latte/compile_uam.sh gen-work/cemu/
 `latte_translate` usa o decompilador do Cemu (`third_party/cemu_latte`,
 MPL-2.0, só no PC) e já escreve GLSL aceito pelo `uam`: o layout de recursos
 do Vulkan sem o `set` (o deko3d liga recursos por estágio) e os builtins de
-vértice/instância com nomes do GL. Falta empacotar no `shadercache.bin` e o
-runtime passar a buscar os shaders pelos hashes do Cemu e a seguir as mesmas
-convenções de binding.
+vértice/instância com nomes do GL. Ao lado de cada `.glsl` vai um `.meta`
+com o contrato do shader (bindings de texturas e uniform blocks, layout do
+`ufBlock`, uniforms remapeados, locations dos atributos).
+
+```bash
+python tools/latte/pack_shader_cache.py gen-work/cemu/glsl_uam gen-work/cemu/dksh_all gen-work/cemu/shadercache.bin
+# Splatoon USA: 6088 shaders (3126 VS + 2962 PS), 50.8 MiB
+```
+
+Pendências:
+- 8 vertex shaders usam 17 atributos e o `uam` do devkitPro aceita 16;
+  falta compilar um `uam` com o patch de 32 atributos (o mesmo do Cemu-nx /
+  tico-Cemu, `uam-32-vertex-attributes.patch`).
+- O runtime ainda lê o formato 1 do `shadercache.bin`: precisa calcular os
+  hashes do Cemu (base/aux) na hora do draw e seguir as convenções de
+  binding do `.meta`.
 
 ## CI (GitHub Actions)
 

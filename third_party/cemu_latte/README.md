@@ -3,9 +3,11 @@
 Used only by the **PC-side** shader translator (`tools/latte/`), never linked
 into the Switch runtime.
 
-- Source: [tico-Cemu](https://github.com/hazevauks/tico-cemu) commit
-  `9e65c7f7e5ae2efe7c1c1931585b8a4bbdd82c5c` (Cemu-nx / Cemu), paths kept as
-  in Cemu's `src/` so the original `#include`s resolve.
+- Source: [Cemu-nx](https://github.com/NaGaa95/Cemu-nx) commit
+  `4b465cf525e740d183b599a3197b64c8baa381d1` (2026-10-20), itself based on
+  [Cemu](https://github.com/cemu-project/Cemu). Copied via tico-Cemu
+  `9e65c7f7`, whose copies are byte-identical to that Cemu-nx commit. Paths
+  are kept as in Cemu's `src/` so the original `#include`s resolve.
 - License: Mozilla Public License 2.0 (`LICENSE.txt`). MPL is file-level
   copyleft: these files stay MPL; the rest of splatoon_nx stays MIT.
 - Files are copied unchanged, except where noted below.

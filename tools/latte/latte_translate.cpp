@@ -60,6 +60,71 @@ std::string MakeUamReady(std::string_view src) {
     return out;
 }
 
+/// Runtime contract of one translated shader, written next to its GLSL as
+/// <name>.meta (little-endian) and packed with the DKSH into shadercache.bin.
+/// Everything is Cemu's *Vulkan* mapping, the layout MakeUamReady keeps.
+///   'SNXM', u32 version 1, u32 type (0 VS, 1 GS, 2 PS), u64 base, u64 aux
+///   u8 uniformMode, i8 ufBlockBinding,
+///   i32 offsets {remapped, uniformRegister, count_uniformRegister,
+///                alphaTestRef, pointSize, fragCoordScale,
+///                windowSpaceToClipSpaceTransform, verticesPerInstance,
+///                endOfBlock}, i32 texScale[18]
+///   u32 n, n x {u8 isRegister, u8 kcacheBank, u16 0, u32 index, u32 mappedIndex}
+///   i8 uniformBufferBinding[16]
+///   u8 n, n x {u8 unit, i8 binding, u8 dim, u8 isInteger, u8 depthCompare,
+///              u8 0, u16 samplerAssignment}
+///   u16 n, n x {u8 semanticId, u8 location}        (vertex attributes)
+///   u32 pixelColorOutputMask, u32 outputParameterMask
+void WriteMeta(const std::filesystem::path& path, uint32_t type, uint64_t base, uint64_t aux,
+               const LatteDecompilerShader& s, const LatteDecompilerOutput_t& out) {
+    std::ofstream f(path, std::ios::binary);
+    auto put = [&](const auto& v) { f.write(reinterpret_cast<const char*>(&v), sizeof(v)); };
+    const auto& off = out.uniformOffsetsVK;
+    const auto& map = out.resourceMappingVK;
+    f.write("SNXM", 4);
+    put(uint32_t(1));
+    put(type);
+    put(base);
+    put(aux);
+    put(uint8_t(s.uniformMode));
+    put(int8_t(map.uniformVarsBufferBindingPoint));
+    for (int32_t v : {off.offset_remapped, off.offset_uniformRegister, off.count_uniformRegister, off.offset_alphaTestRef,
+                      off.offset_pointSize, off.offset_fragCoordScale, off.offset_windowSpaceToClipSpaceTransform,
+                      off.offset_verticesPerInstance, off.offset_endOfBlock})
+        put(v);
+    for (int32_t v : off.offset_texScale) put(v);
+    put(uint32_t(s.list_remappedUniformEntries.size()));
+    for (const auto& e : s.list_remappedUniformEntries) {
+        put(uint8_t(e.isRegister));
+        put(uint8_t(e.kcacheBankId));
+        put(uint16_t(0));
+        put(uint32_t(e.index));
+        put(uint32_t(e.mappedIndex));
+    }
+    for (int8_t b : map.uniformBuffersBindingPoint) put(b);
+    put(uint8_t(s.textureUnitListCount));
+    for (uint32_t i = 0; i < s.textureUnitListCount; ++i) {
+        const uint8_t unit = s.textureUnitList[i];
+        put(unit);
+        put(int8_t(map.textureUnitToBindingPoint[unit]));
+        put(uint8_t(s.textureUnitDim[unit]));
+        put(uint8_t(s.textureIsIntegerFormat[unit]));
+        put(uint8_t(s.textureUsesDepthCompare[unit]));
+        put(uint8_t(0));
+        put(uint16_t(s.textureUnitSamplerAssignment[unit]));
+    }
+    uint16_t attribs = 0;
+    for (int8_t loc : map.attributeMapping) attribs += loc >= 0;
+    put(attribs);
+    for (uint32_t sem = 0; sem < LATTE_NUM_MAX_ATTRIBUTE_LOCATIONS; ++sem) {
+        if (map.attributeMapping[sem] < 0) continue;
+        put(uint8_t(sem));
+        put(uint8_t(map.attributeMapping[sem]));
+    }
+    put(uint32_t(s.pixelColorOutputMask));
+    put(uint32_t(s.outputParameterMask));
+}
+
 struct LshFile {
     uint32_t type = 0;   // 0 VS, 1 GS, 2 PS
     uint64_t base = 0, aux = 0;
@@ -164,6 +229,7 @@ int main(int argc, char** argv) {
         const std::string source = MakeUamReady({shader->strBuf_shaderSource->c_str(), shader->strBuf_shaderSource->getLen()});
         std::ofstream glsl(out_dir / path.filename().replace_extension(".glsl"), std::ios::binary);
         glsl.write(source.data(), std::streamsize(source.size()));
+        WriteMeta(out_dir / path.filename().replace_extension(".meta"), f.type, f.base, f.aux, *shader, out);
         ++ok[f.type];
     }
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
