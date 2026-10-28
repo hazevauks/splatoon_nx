@@ -200,6 +200,27 @@ shader ou qualquer arquivo derivado do jogo (o `.gitignore` já bloqueia).
 Por isso o CI compila só o runtime; o NRO completo é compilado localmente
 (ou num *self-hosted runner* com o dump).
 
+## Shaders (pipeline offline, em construção)
+
+Entrada principal: o cache *transferable* do Cemu para o Splatoon
+(`<titleid>_shaders.bin`), que guarda todo shader Latte usado numa jogatina
+completa — programas R7xx crus, fetch shaders e o estado de registradores
+necessário para recompilá-los. O pacote de shaders do tico-Cemu já traz um
+(`shader_packs/deko/0005000010176900.zip`). Tudo fica em `gen-work/`
+(ignorado pelo git: são dados derivados do jogo).
+
+```bash
+python tools/extract_cemu_dicts.py ../tico-Cemu/src gen-work/cemu   # dicionários zstd do Cemu (MPL-2.0)
+./build-host/cemu_shader_cache gen-work/cemu/0005000010176900_shaders.bin \
+    gen-work/cemu/cemu_reg_dict.zst gen-work/cemu/cemu_shader_dict.zst \
+    --extract gen-work/cemu/splatoon_shaders
+# Splatoon USA: 3134 vertex + 2962 pixel shaders, 0 geometry
+```
+
+Cada `.lsh` extraído tem tipo, hashes do Cemu, o estado de registradores
+compactado e os programas (fetch + vertex, ou pixel). Próximos passos:
+decompilar (LatteDecompiler do Cemu) → GLSL → `uam` → `shadercache.bin`.
+
 ## CI (GitHub Actions)
 
 `.github/workflows/build.yml`:

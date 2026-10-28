@@ -210,6 +210,9 @@ if(NOT SPLATNX_SWITCH)
             add_executable(${tool} tools/${tool}.cpp)
             target_link_libraries(${tool} PRIVATE splatnx_assets splatnx_loader splatnx_warnings)
         endforeach()
+        # Offline shader pipeline: reader for Cemu's transferable shader cache.
+        add_executable(cemu_shader_cache tools/cemu_shader_cache.cpp)
+        target_link_libraries(cemu_shader_cache PRIVATE ZLIB::ZLIB splatnx_zstd splatnx_warnings)
     endif()
 
     if(SPLATNX_BUILD_TESTS)
