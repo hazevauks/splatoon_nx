@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <string_view>
 
 namespace splatnx::os {
@@ -42,9 +43,29 @@ SNX_HLE("coreinit", OSEnableHomeButtonMenu) {}
 // Returning to the Wii U menu = exit the NRO.
 SNX_HLE("sysapp", SYSLaunchMenu) { g_exit_requested = true; }
 SNX_HLE("sysapp", SYSRelaunchTitle) { g_exit_requested = true; }
-// uint64 _SYSGetSystemApplicationTitleId(SysAppIndex) — no system apps to jump to.
-// Explicit because the generic stub would leave r4 (low word) undefined.
-SNX_HLE("sysapp", _SYSGetSystemApplicationTitleId) { hle::Return64(cpu, 0); }
+// uint64 _SYSGetSystemApplicationTitleId(SysAppIndex) — USA title ids (JPN + 0x100).
+// Not only for jumping to apps: FFL keeps its Mii database in Mii Maker's
+// save (usr/save/00050010/1004a100/user/common/db), found through index 4.
+SNX_HLE("sysapp", _SYSGetSystemApplicationTitleId) {
+    static constexpr uint64_t kJpn[] = {
+        0x0005001010040000ull,   // 0 Wii U Menu
+        0x0005001010047000ull,   // 1 System Settings
+        0x0005001010048000ull,   // 2 Parental Controls
+        0x0005001010049000ull,   // 3 User Settings
+        0x000500101004A000ull,   // 4 Mii Maker
+        0x000500101004B000ull,   // 5 Account Settings
+        0x000500101004C000ull,   // 6 Daily Log
+        0x000500101004D000ull,   // 7 Notifications
+        0x000500101004E000ull,   // 8 Health and Safety Information
+        0x0005001B10059000ull,   // 9 Electronic Manual
+        0x000500101005A000ull,   // 10 Wii U Chat
+        0x0005001010062000ull,   // 11 Software/Data Transfer
+    };
+    const uint32_t index = hle::ArgU32(cpu, 0);
+    const uint64_t title = index < std::size(kJpn) ? kJpn[index] + 0x100 : 0;
+    SNX_INFO("sysapp", "_SYSGetSystemApplicationTitleId(%u) -> %016llx", index, static_cast<unsigned long long>(title));
+    hle::Return64(cpu, title);
+}
 
 // OSSystemInfo { u32 busClockSpeed, coreClockSpeed; OSTime baseTime; ... } — 0x20
 SNX_HLE("coreinit", OSGetSystemInfo) {

@@ -91,19 +91,18 @@ sdmc:/switch/splatoon_nx/splatoon_nx_bootstrap.nro
 sdmc:/switch/splatoon_nx/game.wua            ← seu dump (ou game/{code,content,meta})
 sdmc:/switch/splatoon_nx/shadercache.bin     ← gerado pelo pipeline de shaders (ainda não existe)
 sdmc:/switch/splatoon_nx/mods/content/...    ← opcional, sobrepõe o jogo
-sdmc:/switch/splatoon_nx/mlc01/sys/title/0005001b/10056000/content/
-                                             ← recursos de Mii (FFLResHigh.dat…), obrigatório
+sdmc:/switch/splatoon_nx/mlc01/               ← armazenamento do sistema (layout do mlc01 do Cemu)
 sdmc:/switch/splatoon_nx/logs/               ← criado pelo NRO
 sdmc:/switch/splatoon_nx/save/               ← criado pelo NRO
 ```
 
-**Recursos de Mii (obrigatório).** O jogo inicializa a biblioteca de Mii
-(FFL) com arquivos de um título de *sistema* do Wii U, `0005001B10056000`,
-que não fazem parte do jogo; sem eles o boot para num assert do sead. Copie a
-pasta `content/` desse título do seu console (ex.: dump do MLC com o
-dumpling, mesmo caminho que o Cemu usa em `mlc01/`) para
-`mlc01/sys/title/0005001b/10056000/content/`. Sem os arquivos, o log avisa
-`Mii resources missing`.
+**`mlc01/`** é o armazenamento do sistema do Wii U. O NRO grava nele (a
+biblioteca de Mii, FFL, cria seu banco `FFL_HDB.dat` em
+`usr/save/00050010/1004a100/user/common/db/` no boot). Opcional: os recursos de
+Mii do título de sistema `0005001B10056000` (pasta `content/` com
+`FFLResHigh.dat`…, do seu próprio console, mesmo caminho do Cemu) em
+`mlc01/sys/title/0005001b/10056000/content/` — só são usados para desenhar os
+Miis.
 
 O `.wua` tem ~1,5 GiB, então funciona em cartão FAT32 (limite de 4 GiB por
 arquivo) ou exFAT. Para atualizar só o NRO, use o nxlink

@@ -117,15 +117,16 @@ bool MountGame(App& app) {
     app.vfs.Mount("/vol/save", assets::MakeHostDirBackend(std::string(kRoot) + "/save", true));
     if (FileExists(std::string(kRoot) + "/mods/content"))
         app.vfs.Mount("/vol/content", assets::MakeHostDirBackend(std::string(kRoot) + "/mods/content", false));
-    // System titles the game reads through SAVEGetSharedDataTitlePath, laid
-    // out like Cemu's mlc01. Splatoon needs the Mii resources (FFL), title
-    // 0005001B10056000 — dumped from the user's own console.
+    // System storage, laid out like Cemu's mlc01, and writable like the real
+    // one: FFL (Mii library) creates its database usr/save/<Mii Maker>/user/
+    // common/db/FFL_HDB.dat there at boot and fails to initialise otherwise.
+    // sys/title/0005001b/10056000 (Mii resources, from the user's console) is
+    // only needed to render Miis.
     const std::string mlc = std::string(kRoot) + "/mlc01";
-    app.vfs.Mount("/vol/storage_mlc01", assets::MakeHostDirBackend(mlc, false));
+    app.vfs.Mount("/vol/storage_mlc01", assets::MakeHostDirBackend(mlc, true));
     if (!FileExists(mlc + "/sys/title/0005001b/10056000/content/FFLResHigh.dat"))
-        SNX_WARN("boot", "Mii resources missing: copy the content/ folder of system title 0005001B10056000 "
-                         "(FFLResHigh.dat, FFLResMiddle.dat, ...) to %s/sys/title/0005001b/10056000/content/",
-                 mlc.c_str());
+        SNX_INFO("boot", "Mii resources (system title 0005001B10056000) not found in %s/sys/title — Miis will "
+                         "not render", mlc.c_str());
     os::SetFileSystem(&app.vfs);
     return true;
 }
