@@ -16,8 +16,22 @@
 
 namespace splatnx::gfx::latte {
 
+/// One vertex fetch of the fetch shader, as Cemu parses it. Translated vertex
+/// shaders read attributes raw (`uvec4 attrDataSemN`) and byte-swap them
+/// themselves, so the host format is an unsigned integer one of this shape.
+struct VertexAttrib {
+    uint8_t buffer = 0;       // GX2 attribute buffer index (0..15)
+    uint8_t semantic = 0;
+    uint8_t components = 0;   // 0: format not fetchable
+    uint8_t bits = 0;         // per component: 8, 16 or 32
+    bool instanced = false;
+    uint32_t offset = 0;
+};
+
 struct BaseHashes {
     uint64_t vertex = 0, pixel = 0;
+    // The fetch shader's attributes (cached per fetch shader, stable pointer).
+    std::span<const VertexAttrib> attribs;
     // Components, for diagnosing misses.
     uint64_t vs_program = 0, ps_program = 0;   // program hash1 + hash2
     uint64_t fetch_key = 0, ps_input_key = 0;

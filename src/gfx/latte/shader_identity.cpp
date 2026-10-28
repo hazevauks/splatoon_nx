@@ -14,6 +14,9 @@
 #include "glue/GX2TextureRegs.h"
 #include "glue/LatteShaderHash.h"
 
+#include <unordered_map>
+#include <vector>
+
 // Globals Cemu's fetch-shader parser expects. Vulkan: the offline cache was
 // translated with that resource mapping (see tools/latte/latte_translate.cpp).
 LatteGPUState_t LatteGPUState;
@@ -36,6 +39,47 @@ Program ProgramAt(const uint32_t* regs, uint32_t start_reg, const uint8_t* mem) 
     if (!addr || !size) return {};
     return {reinterpret_cast<const uint32_t*>(mem + addr), size};
 }
+
+/// Host shape of a fetch format (Cemu's VulkanPipelineCompiler GetVertexFormat:
+/// every format is fetched as raw unsigned integers).
+void Shape(Latte::E_HWFMT f, VertexAttrib& a) {
+    using F = Latte::E_HWFMT;
+    switch (f) {
+    case F::HWFMT_32_32_32_32_FLOAT: case F::HWFMT_32_32_32_32: a.components = 4; a.bits = 32; break;
+    case F::HWFMT_32_32_32_FLOAT: case F::HWFMT_32_32_32: a.components = 3; a.bits = 32; break;
+    case F::HWFMT_32_32_FLOAT: case F::HWFMT_32_32: a.components = 2; a.bits = 32; break;
+    case F::HWFMT_32_FLOAT: case F::HWFMT_32: case F::HWFMT_2_10_10_10: a.components = 1; a.bits = 32; break;
+    case F::HWFMT_16_16_16_16_FLOAT: case F::HWFMT_16_16_16_16: a.components = 4; a.bits = 16; break;
+    case F::HWFMT_16_16_16_FLOAT: case F::HWFMT_16_16_16: a.components = 3; a.bits = 16; break;
+    case F::HWFMT_16_16_FLOAT: case F::HWFMT_16_16: a.components = 2; a.bits = 16; break;
+    case F::HWFMT_16_FLOAT: case F::HWFMT_16: a.components = 1; a.bits = 16; break;
+    case F::HWFMT_8_8_8_8: a.components = 4; a.bits = 8; break;
+    case F::HWFMT_8_8_8: a.components = 3; a.bits = 8; break;
+    case F::HWFMT_8_8: a.components = 2; a.bits = 8; break;
+    case F::HWFMT_8: a.components = 1; a.bits = 8; break;
+    default: a.components = 0; break;
+    }
+}
+
+std::span<const VertexAttrib> Attribs(const LatteFetchShader* fetch) {
+    static std::unordered_map<const LatteFetchShader*, std::vector<VertexAttrib>> cache;   // fetch shaders live forever
+    auto [it, inserted] = cache.try_emplace(fetch);
+    if (inserted) {
+        for (const auto& group : fetch->bufferGroups) {
+            for (sint32 i = 0; i < group.attribCount; ++i) {
+                const auto& src = group.attrib[i];
+                VertexAttrib a;
+                a.buffer = src.attributeBufferIndex;
+                a.semantic = src.semanticId;
+                a.instanced = src.fetchType == LatteConst::VertexFetchType2::INSTANCE_DATA;
+                a.offset = src.offset;
+                Shape(src.format, a);
+                it->second.push_back(a);
+            }
+        }
+    }
+    return it->second;
+}
 } // namespace
 
 BaseHashes ComputeBaseHashes(const uint32_t* regs, const uint8_t* mem) {
@@ -54,6 +98,7 @@ BaseHashes ComputeBaseHashes(const uint32_t* regs, const uint8_t* mem) {
     if (!fetch)
         fetch = LatteShaderRecompiler_createFetchShader(fs_hash, mutable_regs, const_cast<uint32*>(fs.code), fs.size);
     h.fetch_key = fetch->key;
+    h.attribs = Attribs(fetch);
 
     uint64_t a = 0, b = 0;
     cemu_latte::CalcProgramHash(vs.code, vs.size, a, b);

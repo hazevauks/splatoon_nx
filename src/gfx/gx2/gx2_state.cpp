@@ -76,16 +76,23 @@ DepthTarget GpuState::DecodeDepthTarget() const {
 }
 
 Viewport GpuState::DecodeViewport() const {
-    // Latte viewport transform: x_win = x_ndc * XSCALE + XOFFSET
+    // Latte viewport transform: win = ndc * SCALE + OFFSET, window y growing
+    // downwards (GX2 writes YSCALE = -height/2). The deko3d device keeps its
+    // default upper-left origin, which maps ndc +1 to the top edge (v.y), so a
+    // positive height reproduces the transform: y = YOFFSET + YSCALE.
     const float xs = RegF(reg::PA_CL_VPORT_XSCALE + 0), xo = RegF(reg::PA_CL_VPORT_XSCALE + 1);
     const float ys = RegF(reg::PA_CL_VPORT_XSCALE + 2), yo = RegF(reg::PA_CL_VPORT_XSCALE + 3);
     const float zs = RegF(reg::PA_CL_VPORT_XSCALE + 4), zo = RegF(reg::PA_CL_VPORT_XSCALE + 5);
     Viewport v;
     v.width = xs * 2.0f;
     v.x = xo - xs;
-    v.height = ys * 2.0f;   // GL-style lower-left origin; the deko3d device is created to match
-    v.y = yo - ys;
-    v.near_z = zo - zs;     // clip-space z in [-1, 1] (DepthMinusOneToOne)
+    v.height = ys * -2.0f;
+    v.y = yo + ys;
+    // Depth range [0,1] device: the translated vertex shaders already map
+    // GL clip z to [0,1] unless HalfZ (DX_CLIP_SPACE_DEF) is set (Cemu's
+    // LatteRenderTarget_updateViewport).
+    const bool half_z = (Reg(reg::PA_CL_CLIP_CNTL) >> 19) & 1;
+    v.near_z = half_z ? zo : zo - zs;
     v.far_z = zo + zs;
     return v;
 }

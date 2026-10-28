@@ -10,12 +10,19 @@
 //   * GX2SwapScanBuffers composites TV + DRC into the swapchain image according
 //     to the GamePad-screen layout (input/gamepad_screen.h) and presents.
 //
+// Draws use the offline-translated game shaders (shader_cache.h) with Cemu's
+// Vulkan resource contract: a per-stage uf block (uniform registers, remapped
+// uniforms, viewport helpers), GX2 uniform blocks as raw uniform buffers, and
+// vertex attributes fetched as raw integers that the shader byte-swaps.
+//
 // What is still bring-up level (see docs/architecture.md, "GPU roadmap"):
-//   textures (detiling + descriptor sets), surface allocator (bump only),
-//   vertex/uniform buffer caching (re-uploaded per draw), MSAA, stream-out.
+//   textures (1x1 placeholders until detiling), surface allocator (bump only),
+//   vertex/uniform buffer caching (re-uploaded per draw), rects, MSAA,
+//   stream-out.
 #pragma once
 
 #include "gfx/deko/shader_cache.h"
+#include "gfx/latte/shader_identity.h"
 #include "gfx/gx2/gx2_state.h"
 
 #include <deko3d.h>
@@ -46,6 +53,7 @@ struct RendererStats {
     uint32_t frames = 0, draws = 0, draws_skipped = 0, clears = 0, scan_copies = 0;
     // Offline shader cache lookups per draw (both stages found = resolved).
     uint32_t draws_resolved = 0, vs_misses = 0, ps_misses = 0;
+    uint32_t draws_issued = 0;   // actually sent to the GPU
 };
 
 class DkRenderer final : public gx2::GpuBackend {
@@ -61,7 +69,6 @@ public:
     void Shutdown();
 
     void SetLayoutProvider(std::function<CompositeLayout()> provider) { layout_provider_ = std::move(provider); }
-    void SetDebugDrawMissing(bool enable) { debug_draw_missing_ = enable && fallback_loaded_; }
     [[nodiscard]] const RendererStats& Stats() const { return stats_; }
 
     /// Bootstrap/testing helper: fill a scan image with a solid colour.
@@ -90,13 +97,16 @@ private:
     static void CmdBufAddMem(void* userdata, DkCmdBuf cmdbuf, size_t min_req_size);
 
     void BeginFrameIfNeeded();
-    bool CreateImage(DkImage& out, uint32_t w, uint32_t h, DkImageFormat fmt, uint32_t flags);
+    bool CreateImage(DkImage& out, uint32_t w, uint32_t h, DkImageFormat fmt, uint32_t flags,
+                     DkImageType type = DkImageType_2D, uint32_t depth = 1);
+    bool CreatePlaceholderTextures();
     Surface* GetSurface(uint32_t guest_addr, uint32_t width, uint32_t height, uint32_t gx2_format);
     UploadAlloc Upload(uint32_t size, uint32_t align);
     void BindTargets(const gx2::GpuState& state);
     void ApplyFixedFunction(const gx2::GpuState& state);
-    void BindUniformBlocks(const gx2::GpuState& state, DkStage stage, uint32_t resource_base);
-    bool SetupVertexInput(const gx2::GpuState& state, const gx2::FetchLayout& fetch);
+    void BindStageResources(const gx2::GpuState& state, const ShaderMeta& meta, DkStage stage);
+    bool SetupVertexInput(const gx2::GpuState& state, std::span<const latte::VertexAttrib> attribs,
+                          const ShaderMeta& vs);
 
     DkDevice device_ = nullptr;
     DkQueue queue_ = nullptr;
@@ -129,12 +139,13 @@ private:
     std::unordered_map<uint64_t, bool> seen_shaders_;
     void NoteShader(bool vertex, uint64_t base, bool found, uint64_t program_hash, uint64_t fetch_key,
                     uint64_t ps_input_key);
-    // Runtime's own shaders (RomFS). Draws whose game shaders are not in the
-    // cache are rendered flat magenta with these when debug_draw_missing_ is
-    // set, so geometry is visible while the shader harvest is incomplete.
-    DkShader fallback_vs_{}, fallback_ps_{};
-    bool fallback_loaded_ = false;
-    bool debug_draw_missing_ = false;
+
+    // 1x1 placeholder textures, one per sampler type the translated shaders
+    // declare (Cemu E_DIM), plus depth ones for shadow samplers.
+    enum Placeholder : uint32_t { kTex1D, kTex2D, kTex3D, kTexCubeArray, kTex2DArray, kTexDepth2D, kTexDepth2DArray,
+                                  kNumPlaceholders };
+    std::array<DkImage, kNumPlaceholders> placeholders_{};
+    DkMemBlock descriptor_mem_ = nullptr;   // image descriptors, then 2 samplers (plain, depth compare)
     std::function<CompositeLayout()> layout_provider_;
     RendererStats stats_;
 };

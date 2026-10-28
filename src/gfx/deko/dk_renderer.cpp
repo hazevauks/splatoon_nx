@@ -59,9 +59,10 @@ DkRenderer::~DkRenderer() { Shutdown(); }
 bool DkRenderer::Init(const std::string& shader_cache_path, const std::string& harvest_path) {
     DkDeviceMaker dev_maker;
     dkDeviceMakerDefaults(&dev_maker);
-    // Match GX2's GL conventions so viewports/depth need no rewriting:
-    // clip-space z in [-1,1] and a lower-left window origin.
-    dev_maker.flags = DkDeviceFlags_DepthMinusOneToOne | DkDeviceFlags_OriginLowerLeft;
+    // Cemu's Vulkan conventions, which the translated shaders follow: depth
+    // range [0,1] (the shaders remap GL clip z themselves) and window y
+    // growing downwards, so images keep the Wii U's row order (row 0 = top).
+    dev_maker.flags = DkDeviceFlags_DepthZeroToOne | DkDeviceFlags_OriginUpperLeft;
     device_ = dkDeviceCreate(&dev_maker);
     if (!device_) return false;
 
@@ -118,9 +119,7 @@ bool DkRenderer::Init(const std::string& shader_cache_path, const std::string& h
     shaders_ = std::make_unique<ShaderCache>(device_, kShaderArenaSize);
     shaders_->Load(shader_cache_path);
     shaders_->SetHarvestDir(harvest_path);
-    fallback_loaded_ = shaders_->LoadDksh("romfs:/shaders/splatnx_fallback_vsh.dksh", fallback_vs_) &&
-                       shaders_->LoadDksh("romfs:/shaders/splatnx_fallback_fsh.dksh", fallback_ps_);
-    if (!fallback_loaded_) SNX_WARN("gfx", "fallback shaders missing from RomFS");
+    if (!CreatePlaceholderTextures()) SNX_ERROR("gfx", "placeholder textures failed");
 
     SNX_INFO("gfx", "deko3d ready: fb %ux%u, surface pool %u MiB", kFbWidth, kFbHeight, kSurfacePoolSize >> 20);
     return device_ && queue_ && swapchain_ && cmdbuf_ && surface_mem_;
@@ -134,7 +133,7 @@ void DkRenderer::Shutdown() {
     if (swapchain_) dkSwapchainDestroy(swapchain_);
     if (cmdbuf_) dkCmdBufDestroy(cmdbuf_);
     if (queue_) dkQueueDestroy(queue_);
-    for (DkMemBlock m : {upload_mem_, cmd_mem_, surface_mem_, fb_mem_})
+    for (DkMemBlock m : {descriptor_mem_, upload_mem_, cmd_mem_, surface_mem_, fb_mem_})
         if (m) dkMemBlockDestroy(m);
     dkDeviceDestroy(device_);
     device_ = nullptr;
@@ -165,6 +164,11 @@ void DkRenderer::BeginFrameIfNeeded() {
     upload_cursor_ = 0;
     dkCmdBufClear(cmdbuf_);
     CmdBufAddMem(this, cmdbuf_, kCmdChunk);
+    if (descriptor_mem_) {
+        const DkGpuAddr set = dkMemBlockGetGpuAddr(descriptor_mem_);
+        dkCmdBufBindImageDescriptorSet(cmdbuf_, set, kNumPlaceholders);
+        dkCmdBufBindSamplerDescriptorSet(cmdbuf_, set + kNumPlaceholders * sizeof(DkImageDescriptor), 2);
+    }
     in_frame_ = true;
     targets_dirty_ = true;
 }
@@ -181,13 +185,16 @@ DkRenderer::UploadAlloc DkRenderer::Upload(uint32_t size, uint32_t align) {
     return {static_cast<uint8_t*>(dkMemBlockGetCpuAddr(upload_mem_)) + abs, dkMemBlockGetGpuAddr(upload_mem_) + abs};
 }
 
-bool DkRenderer::CreateImage(DkImage& out, uint32_t w, uint32_t h, DkImageFormat fmt, uint32_t flags) {
+bool DkRenderer::CreateImage(DkImage& out, uint32_t w, uint32_t h, DkImageFormat fmt, uint32_t flags, DkImageType type,
+                             uint32_t depth) {
     DkImageLayoutMaker lm;
     dkImageLayoutMakerDefaults(&lm, device_);
+    lm.type = type;
     lm.flags = flags;
     lm.format = fmt;
     lm.dimensions[0] = w;
     lm.dimensions[1] = h;
+    lm.dimensions[2] = depth;
     DkImageLayout layout;
     dkImageLayoutInitialize(&layout, &lm);
     const uint32_t offset = AlignUp(surface_used_, dkImageLayoutGetAlignment(&layout));
@@ -269,8 +276,8 @@ void DkRenderer::CopyToScanBuffer(const ColorBuffer& cb, ScanTarget target) {
     dkImageViewDefaults(&dst, tv ? &tv_image_ : &drc_image_);
     const DkImageRect src_rect = Rect(0, 0, surf->width, surf->height);
     const DkImageRect dst_rect = tv ? Rect(0, 0, kTvWidth, kTvHeight) : Rect(0, 0, kDrcWidth, kDrcHeight);
-    // GX2 renders with a GL lower-left origin; scan-out is top-down. (verify on hardware)
-    dkCmdBufBlitImage(cmdbuf_, &src, &src_rect, &dst, &dst_rect, DkBlitFlag_FilterLinear | DkBlitFlag_FlipY, 0);
+    // Same row order as scan-out (upper-left origin device).
+    dkCmdBufBlitImage(cmdbuf_, &src, &src_rect, &dst, &dst_rect, DkBlitFlag_FilterLinear, 0);
     ++stats_.scan_copies;
 }
 
@@ -291,8 +298,9 @@ void DkRenderer::SwapScanBuffers() {
     if (stats_.frames % 300 == 0 && stats_.draws) {
         size_t hits = 0;
         for (const auto& [key, found] : seen_shaders_) hits += found;
-        SNX_INFO("shader", "frame %u: %zu/%zu distinct shaders in cache; draws %u resolved, %u VS / %u PS misses",
-                 stats_.frames, hits, seen_shaders_.size(), stats_.draws_resolved, stats_.vs_misses, stats_.ps_misses);
+        SNX_INFO("shader", "frame %u: %zu/%zu distinct shaders in cache; draws %u resolved, %u issued, %u VS / %u PS misses",
+                 stats_.frames, hits, seen_shaders_.size(), stats_.draws_resolved, stats_.draws_issued, stats_.vs_misses,
+                 stats_.ps_misses);
     }
     const CompositeLayout layout = layout_provider_ ? layout_provider_() : CompositeLayout{};
     const int slot = dkQueueAcquireImage(queue_, swapchain_);
@@ -324,13 +332,12 @@ void DkRenderer::SwapScanBuffers() {
 
     if (layout.cursor_visible) {
         // A cursor without a shader: two scissored clears (white outline,
-        // dark centre). Scissor y is in window space, which is lower-left
-        // origin on this device, hence the flip. (verify on hardware)
+        // dark centre).
         dkCmdBufBarrier(cmdbuf_, DkBarrier_Fragments, 0);
         auto box = [&](uint32_t half, float c) {
             const uint32_t x = layout.cursor_x > half ? layout.cursor_x - half : 0;
             const uint32_t y = layout.cursor_y > half ? layout.cursor_y - half : 0;
-            const DkScissor sc{x, kFbHeight - std::min(kFbHeight, y + 2 * half), 2 * half, 2 * half};
+            const DkScissor sc{x, y, 2 * half, 2 * half};
             dkCmdBufSetScissors(cmdbuf_, 0, &sc, 1);
             dkCmdBufClearColorFloat(cmdbuf_, 0, DkColorMask_RGBA, c, c, c, 1.0f);
         };
@@ -402,6 +409,7 @@ void DkRenderer::ApplyFixedFunction(const GpuState& st) {
     const bool cull_front = mode & 1, cull_back = mode & 2;
     rs.cullMode = cull_front && cull_back ? DkFace_FrontAndBack : cull_front ? DkFace_Front : cull_back ? DkFace_Back : DkFace_None;
     rs.frontFace = (mode & 4) ? DkFrontFace_CW : DkFrontFace_CCW;
+    rs.rasterizerEnable = !((st.Reg(reg::PA_CL_CLIP_CNTL) >> 22) & 1);   // DX_RASTERIZATION_KILL
     dkCmdBufBindRasterizerState(cmdbuf_, &rs);
 
     // Depth / stencil (DB_DEPTH_CONTROL)
@@ -458,84 +466,187 @@ void DkRenderer::ApplyFixedFunction(const GpuState& st) {
                           st.RegF(reg::CB_BLEND_RED + 2), st.RegF(reg::CB_BLEND_RED + 3));
 }
 
-void DkRenderer::BindUniformBlocks(const GpuState& st, DkStage stage, uint32_t resource_base) {
-    // Uniform blocks are big-endian float/int words in guest memory: copy and
-    // swap 32-bit words into the upload ring. Binding i == GX2 location i (the
-    // shader translator emits `layout(binding = i)` accordingly).
-    // NOTE(perf): hottest path after draw setup. Cache by (addr, size) and
-    // reuse until GX2Invalidate(UNIFORM_BLOCK) touches the range.
-    for (uint32_t i = 0; i < 14; ++i) {
-        const auto res = st.Resource(resource_base + kResUniformOffset + i);
-        const uint32_t addr = res[0], size = res[1];
-        if (!addr || !size) continue;
-        const UploadAlloc a = Upload(AlignUp(size, 16), DK_UNIFORM_BUF_ALIGNMENT);
-        copy_swap32(a.cpu, os::Mem().Ptr<const uint8_t>(addr), size / 4);
-        dkCmdBufBindUniformBuffer(cmdbuf_, stage, i, a.gpu, AlignUp(size, 16));
+bool DkRenderer::CreatePlaceholderTextures() {
+    struct Spec {
+        DkImageType type;
+        DkImageFormat format;
+        uint32_t layers;   // texels to fill (cube: 6 faces)
+    };
+    static constexpr Spec kSpecs[kNumPlaceholders] = {
+        {DkImageType_1D, DkImageFormat_RGBA8_Unorm, 1},      {DkImageType_2D, DkImageFormat_RGBA8_Unorm, 1},
+        {DkImageType_3D, DkImageFormat_RGBA8_Unorm, 1},      {DkImageType_CubemapArray, DkImageFormat_RGBA8_Unorm, 6},
+        {DkImageType_2DArray, DkImageFormat_RGBA8_Unorm, 1}, {DkImageType_2D, DkImageFormat_ZF32, 1},
+        {DkImageType_2DArray, DkImageFormat_ZF32, 1},
+    };
+    descriptor_mem_ = MakeMemBlock(device_, DK_MEMBLOCK_ALIGNMENT, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+    if (!descriptor_mem_) return false;
+    auto* images = static_cast<DkImageDescriptor*>(dkMemBlockGetCpuAddr(descriptor_mem_));
+    auto* samplers = reinterpret_cast<DkSamplerDescriptor*>(images + kNumPlaceholders);
+
+    // The copies go out with the first frame. Texels: opaque white, and depth
+    // 1.0 so shadow compares pass.
+    BeginFrameIfNeeded();
+    const UploadAlloc texels = Upload(64, 64);
+    auto* t = static_cast<uint32_t*>(texels.cpu);
+    for (uint32_t i = 0; i < 8; ++i) t[i] = 0xFFFFFFFFu;
+    for (uint32_t i = 8; i < 16; ++i) t[i] = 0x3F800000u;
+    for (uint32_t i = 0; i < kNumPlaceholders; ++i) {
+        const Spec& sp = kSpecs[i];
+        if (!CreateImage(placeholders_[i], 1, 1, sp.format, 0, sp.type, 1)) return false;
+        DkImageView view;
+        dkImageViewDefaults(&view, &placeholders_[i]);
+        dkImageDescriptorInitialize(&images[i], &view, false, false);
+        const DkCopyBuf src{texels.gpu + (sp.format == DkImageFormat_ZF32 ? 32 : 0), 0, 0};
+        const DkImageRect rect{0, 0, 0, 1, 1, sp.layers};
+        dkCmdBufCopyBufferToImage(cmdbuf_, &src, &view, &rect, 0);
     }
+    dkCmdBufBarrier(cmdbuf_, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
+
+    DkSampler smp;
+    dkSamplerDefaults(&smp);
+    smp.minFilter = smp.magFilter = DkFilter_Linear;
+    dkSamplerDescriptorInitialize(&samplers[0], &smp);
+    smp.compareEnable = true;
+    smp.compareOp = DkCompareOp_Lequal;
+    dkSamplerDescriptorInitialize(&samplers[1], &smp);
+    return true;
 }
 
-bool DkRenderer::SetupVertexInput(const GpuState& st, const FetchLayout& fetch) {
-    DkVtxAttribState attribs[32] = {};
+void DkRenderer::BindStageResources(const GpuState& st, const ShaderMeta& m, DkStage stage) {
+    auto& mem = os::Mem();
+    const bool vertex = m.stage == ShaderStage::Vertex;
+    const uint32_t res_base = vertex ? kResVsBase : kResPsBase;
+    // GX2 uniform block i (GX2Set*UniformBlock): guest address, size.
+    auto block = [&](uint32_t i) { return st.Resource(res_base + kResUniformOffset + (i & 15)); };
+
+    // uf block: the decompiler's own uniforms (Cemu's
+    // VulkanRenderer::uniformData_updateUniformVars).
+    if (m.uf_block_binding >= 0 && m.uf_block_size > 0) {
+        const uint32_t size = AlignUp(uint32_t(m.uf_block_size), 16);
+        const UploadAlloc a = Upload(size, DK_UNIFORM_BUF_ALIGNMENT);
+        auto* u = static_cast<uint8_t*>(a.cpu);
+        std::memset(u, 0, size);
+        // ALU constants (GX2Set*UniformReg): VS at 0x400 dwords, PS at 0.
+        const uint32_t* alu = st.RawRegs() + kAluConstBase + (vertex ? kAluConstVsBase : kAluConstPsBase);
+        auto put_f = [&](int32_t off, std::initializer_list<float> v) {
+            if (off >= 0) std::memcpy(u + off, v.begin(), v.size() * sizeof(float));
+        };
+        if (m.off_uniform_register >= 0)
+            std::memcpy(u + m.off_uniform_register, alu, uint32_t(m.count_uniform_register) * 16);
+        if (m.off_remapped >= 0) {
+            for (const auto& e : m.remapped) {
+                uint8_t* dst = u + m.off_remapped + e.mapped * 16;
+                if (e.is_register) {
+                    std::memcpy(dst, alu + e.index * 4, 16);
+                } else {
+                    // Uniform blocks are already little-endian (GX2 apps
+                    // GX2EndianSwap them for the GPU): copied raw.
+                    const auto res = block(e.bank);
+                    if (res[0] && e.index * 16 + 16 <= res[1])
+                        std::memcpy(dst, mem.Ptr<const uint8_t>(res[0] + e.index * 16), 16);
+                }
+            }
+        }
+        // Guest viewport size as Cemu keeps it (height = YSCALE / -0.5).
+        const float vp_w = float(int32_t(st.RegF(reg::PA_CL_VPORT_XSCALE) * 2.0f));
+        const float vp_h = float(int32_t(st.RegF(reg::PA_CL_VPORT_XSCALE + 2) * -2.0f));
+        put_f(m.off_alpha_test_ref, {st.RegF(reg::SX_ALPHA_REF)});
+        const float point = float(st.Reg(reg::PA_SU_POINT_SIZE) >> 16) / 8.0f;
+        put_f(m.off_point_size, {point > 0.0f ? point : 1.0f / 8.0f});
+        put_f(m.off_frag_coord_scale, {1.0f, 1.0f, vp_w, vp_h});
+        put_f(m.off_window_to_clip, {vp_w != 0.0f ? 2.0f / vp_w : 0.0f, vp_h != 0.0f ? 2.0f / vp_h : 0.0f});
+        for (int32_t off : m.off_tex_scale) put_f(off, {1.0f, 1.0f});
+        // off_vertices_per_instance: stream-out only, left 0.
+        dkCmdBufBindUniformBuffer(cmdbuf_, stage, uint32_t(m.uf_block_binding), a.gpu, size);
+    }
+
+    // Uniform buffers (FULL_CBANK shaders): GX2 uniform block i at its binding.
+    // NOTE(perf): re-uploaded per draw; cache by range until GX2Invalidate.
+    for (uint32_t i = 0; i < 16; ++i) {
+        const int8_t binding = m.uniform_buffer_binding[i];
+        if (binding < 0) continue;
+        const auto res = block(i);
+        const uint32_t size = std::min<uint32_t>(AlignUp(res[1], 16), DK_UNIFORM_BUF_MAX_SIZE);
+        if (!res[0] || !size) continue;
+        const UploadAlloc a = Upload(size, DK_UNIFORM_BUF_ALIGNMENT);
+        std::memcpy(a.cpu, mem.Ptr<const uint8_t>(res[0]), std::min(size, res[1]));
+        dkCmdBufBindUniformBuffer(cmdbuf_, stage, uint32_t(binding), a.gpu, size);
+    }
+
+    // Textures: placeholders of the declared sampler type until the texture
+    // cache exists (Cemu E_DIM: 0 1D, 1 2D, 2 3D, 3 cube (array), 5 2D array).
+    DkResHandle handles[DK_NUM_TEXTURE_BINDINGS];
+    uint32_t count = 0;
+    for (const auto& t : m.textures) {
+        if (t.binding < 0 || t.binding >= int(DK_NUM_TEXTURE_BINDINGS)) continue;
+        while (count <= uint32_t(t.binding)) handles[count++] = dkMakeTextureHandle(kTex2D, 0);
+        uint32_t image = kTex2D;
+        switch (t.dim) {
+        case 0: image = kTex1D; break;
+        case 2: image = kTex3D; break;
+        case 3: image = kTexCubeArray; break;
+        case 5: case 7: image = t.depth_compare ? kTexDepth2DArray : kTex2DArray; break;
+        default: image = t.depth_compare ? kTexDepth2D : kTex2D; break;
+        }
+        handles[t.binding] = dkMakeTextureHandle(image, t.depth_compare ? 1 : 0);
+    }
+    if (count) dkCmdBufBindTextures(cmdbuf_, stage, 0, handles, count);
+}
+
+bool DkRenderer::SetupVertexInput(const GpuState& st, std::span<const latte::VertexAttrib> attribs, const ShaderMeta& vs) {
+    // Cemu's Vulkan vertex input: each fetched attribute goes to the location
+    // the shader gave its semantic, as raw unsigned integers.
+    static constexpr DkVtxAttribSize kSize[3][4] = {
+        {DkVtxAttribSize_1x8, DkVtxAttribSize_2x8, DkVtxAttribSize_3x8, DkVtxAttribSize_4x8},
+        {DkVtxAttribSize_1x16, DkVtxAttribSize_2x16, DkVtxAttribSize_3x16, DkVtxAttribSize_4x16},
+        {DkVtxAttribSize_1x32, DkVtxAttribSize_2x32, DkVtxAttribSize_3x32, DkVtxAttribSize_4x32},
+    };
+    DkVtxAttribState states[DK_MAX_VERTEX_ATTRIBS] = {};
     uint32_t num_attribs = 0;
     struct BufInfo {
-        bool used = false;
-        uint32_t stride = 0, divisor = 0;
-    } bufs[16];
+        bool used = false, instanced = false;
+    } bufs[DK_MAX_VERTEX_BUFFERS];
 
-    for (const AttribStream& s : fetch.streams) {
-        const uint32_t loc = s.location, buf = s.buffer;
-        AttribFormatInfo fi;
-        if (loc >= 32 || buf >= 16 || !TranslateAttribFormat(s.format, fi)) continue;
-        DkVtxAttribState& a = attribs[loc];
-        a.bufferId = buf;
-        a.isFixed = 0;
-        a.offset = s.offset;
-        a.size = fi.size;
-        a.type = fi.type;
-        num_attribs = std::max(num_attribs, loc + 1);
-        bufs[buf].used = true;
-        if (uint32_t(s.index_type) == 1) bufs[buf].divisor = std::max<uint32_t>(1, s.alu_divisor);
+    for (const auto& a : attribs) {
+        if (!a.components || a.buffer >= DK_MAX_VERTEX_BUFFERS) continue;
+        const auto it = std::find_if(vs.attributes.begin(), vs.attributes.end(),
+                                     [&](const ShaderMeta::Attribute& x) { return x.semantic == a.semantic; });
+        if (it == vs.attributes.end() || it->location >= DK_MAX_VERTEX_ATTRIBS) continue;
+        DkVtxAttribState& d = states[it->location];
+        d.bufferId = a.buffer;
+        d.isFixed = 0;
+        d.offset = a.offset;
+        d.size = kSize[a.bits == 8 ? 0 : a.bits == 16 ? 1 : 2][a.components - 1];
+        d.type = DkVtxAttribType_Uint;
+        bufs[a.buffer].used = true;
+        bufs[a.buffer].instanced |= a.instanced;
     }
-    // Unused locations below the highest one: fixed zero inputs.
+    // Locations the fetch shader does not feed: fixed zero.
+    for (const auto& x : vs.attributes) num_attribs = std::max<uint32_t>(num_attribs, x.location + 1u);
+    num_attribs = std::min<uint32_t>(num_attribs, DK_MAX_VERTEX_ATTRIBS);
     for (uint32_t i = 0; i < num_attribs; ++i) {
-        if (!attribs[i].size) {
-            attribs[i].isFixed = 1;
-            attribs[i].size = DkVtxAttribSize_1x32;
-            attribs[i].type = DkVtxAttribType_Float;
-        }
+        if (states[i].size) continue;
+        states[i].isFixed = 1;
+        states[i].size = DkVtxAttribSize_4x32;
+        states[i].type = DkVtxAttribType_Uint;
     }
 
-    DkVtxBufferState buffer_states[16] = {};
+    DkVtxBufferState buffer_states[DK_MAX_VERTEX_BUFFERS] = {};
     uint32_t num_buffers = 0;
-    for (uint32_t b = 0; b < 16; ++b) {
+    for (uint32_t b = 0; b < DK_MAX_VERTEX_BUFFERS; ++b) {
         if (!bufs[b].used) continue;
         const auto res = st.Resource(kResVertexBufferBase + b);
         const uint32_t addr = res[0], size = res[1], stride = res[2];
         if (!addr || !size) return false;
-        buffer_states[b] = {stride, bufs[b].divisor};
-        num_buffers = std::max(num_buffers, b + 1);
-
-        // Copy, then swap each attribute in place with its own granularity
-        // (interleaved buffers mix 32-bit floats with 8-bit colours).
-        // NOTE(perf): per-draw re-upload; see BindUniformBlocks.
-        const UploadAlloc a = Upload(size, 16);
-        auto* dst = static_cast<uint8_t*>(a.cpu);
-        std::memcpy(dst, os::Mem().Ptr<const uint8_t>(addr), size);
-        const uint32_t count = stride ? size / stride : 1;
-        for (const AttribStream& s : fetch.streams) {
-            AttribFormatInfo fi;
-            if (uint32_t(s.buffer) != b || !TranslateAttribFormat(s.format, fi) || fi.swap_unit == 1) continue;
-            if (uint32_t(s.endian_swap) == 0) continue;   // GX2_ENDIAN_SWAP_NONE
-            for (uint32_t v = 0; v < count; ++v) {
-                uint8_t* p = dst + v * stride + uint32_t(s.offset);
-                if (p + fi.bytes > dst + size) break;
-                if (fi.swap_unit == 4) swap32_inplace(p, fi.bytes / 4);
-                else for (uint32_t k = 0; k < fi.bytes; k += 2) std::swap(p[k], p[k + 1]);
-            }
-        }
-        dkCmdBufBindVtxBuffer(cmdbuf_, b, a.gpu, size);
+        buffer_states[b] = {stride, bufs[b].instanced ? 1u : 0u};
+        num_buffers = b + 1;
+        // Raw copy: the shader byte-swaps per the fetch instruction.
+        // NOTE(perf): per-draw re-upload; see BindStageResources.
+        const UploadAlloc u = Upload(size, 16);
+        std::memcpy(u.cpu, os::Mem().Ptr<const uint8_t>(addr), size);
+        dkCmdBufBindVtxBuffer(cmdbuf_, b, u.gpu, size);
     }
-    dkCmdBufBindVtxAttribState(cmdbuf_, attribs, num_attribs);
+    dkCmdBufBindVtxAttribState(cmdbuf_, states, num_attribs);
     dkCmdBufBindVtxBufferState(cmdbuf_, buffer_states, num_buffers);
     return true;
 }
@@ -552,14 +663,10 @@ void DkRenderer::NoteShader(bool vertex, uint64_t base, bool found, uint64_t pro
                  (unsigned long long)fetch_key, (unsigned long long)ps_input_key);
 }
 
-void DkRenderer::Draw(const GpuState& st, const DrawCall& d, const FetchLayout* fetch) {
+void DkRenderer::Draw(const GpuState& st, const DrawCall& d, const FetchLayout* /*fetch*/) {
     BeginFrameIfNeeded();
     ++stats_.draws;
 
-    if (!fetch) {
-        ++stats_.draws_skipped;
-        return;
-    }
     // Identify the shaders the way Cemu does and look them up in the offline
     // cache; missing ones are harvested (.lsh) for the PC translator.
     auto& mem = os::Mem();
@@ -569,53 +676,47 @@ void DkRenderer::Draw(const GpuState& st, const DrawCall& d, const FetchLayout* 
         ++stats_.draws_skipped;
         return;
     }
-    const CachedShader vs_entry = shaders_->Find(ShaderStage::Vertex, ids.vertex, regs);
-    const CachedShader ps_entry = shaders_->Find(ShaderStage::Pixel, ids.pixel, regs);
+    const CachedShader vs = shaders_->Find(ShaderStage::Vertex, ids.vertex, regs);
+    const CachedShader ps = shaders_->Find(ShaderStage::Pixel, ids.pixel, regs);
     auto program = [&](uint32_t start_reg) {
         return std::span<const uint8_t>(mem.Ptr<const uint8_t>(regs[start_reg] << 8), regs[start_reg + 1] << 3);
     };
-    if (!vs_entry) {
+    if (!vs) {
         ++stats_.vs_misses;
         shaders_->Harvest(ShaderStage::Vertex, ids.vertex, regs, program(pm4::reg::SQ_PGM_START_FS),
                           program(pm4::reg::SQ_PGM_START_VS));
     }
-    if (!ps_entry) {
+    if (!ps) {
         ++stats_.ps_misses;
         shaders_->Harvest(ShaderStage::Pixel, ids.pixel, regs, {}, program(pm4::reg::SQ_PGM_START_PS));
     }
-    NoteShader(true, ids.vertex, bool(vs_entry), ids.vs_program, ids.fetch_key, ids.ps_input_key);
-    NoteShader(false, ids.pixel, bool(ps_entry), ids.ps_program, 0, ids.ps_input_key);
-    if (vs_entry && ps_entry) ++stats_.draws_resolved;
-
-    // Binding the translated shaders' resources (uf block, uniform buffers,
-    // raw vertex attributes, textures — ShaderMeta) comes next; until then
-    // draws are only identified, or drawn flat with the debug fallback.
-    if (!debug_draw_missing_) {
+    NoteShader(true, ids.vertex, bool(vs), ids.vs_program, ids.fetch_key, ids.ps_input_key);
+    NoteShader(false, ids.pixel, bool(ps), ids.ps_program, 0, ids.ps_input_key);
+    if (!vs || !ps) {
         ++stats_.draws_skipped;
         return;
     }
-    const DkShader* vs = &fallback_vs_;
-    const DkShader* ps = &fallback_ps_;
-
-    BindTargets(st);
-    ApplyFixedFunction(st);
-    const DkShader* stages[] = {vs, ps};
-    dkCmdBufBindShaders(cmdbuf_, DkStageFlag_GraphicsMask, stages, 2);
-    BindUniformBlocks(st, DkStage_Vertex, kResVsBase);
-    BindUniformBlocks(st, DkStage_Fragment, kResPsBase);
-    // TODO: textures — detile (AddrLib macro tiling), upload once, build image
-    // + sampler descriptor sets, dkCmdBufBindTextures.
-    if (!SetupVertexInput(st, *fetch)) {
-        ++stats_.draws_skipped;
-        return;
-    }
+    ++stats_.draws_resolved;
 
     bool emulate = false;
     const DkPrimitive prim = TranslatePrimitive(uint32_t(d.mode), emulate);
-    if (emulate) {   // GX2 Rects: TODO expand on the CPU / geometry shader
+    if (emulate) {   // GX2 Rects: Cemu expands them with a geometry shader; TODO
         ++stats_.draws_skipped;
         return;
     }
+
+    BindTargets(st);
+    ApplyFixedFunction(st);
+    const DkShader* stages[] = {vs.shader, ps.shader};
+    dkCmdBufBindShaders(cmdbuf_, DkStageFlag_GraphicsMask, stages, 2);
+    BindStageResources(st, *vs.meta, DkStage_Vertex);
+    BindStageResources(st, *ps.meta, DkStage_Fragment);
+    if (!SetupVertexInput(st, ids.attribs, *vs.meta)) {
+        ++stats_.draws_skipped;
+        return;
+    }
+
+    ++stats_.draws_issued;
     if (!d.indexed) {
         dkCmdBufDraw(cmdbuf_, prim, d.count, d.instances, d.first_vertex, 0);
         return;

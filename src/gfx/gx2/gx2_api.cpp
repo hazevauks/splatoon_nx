@@ -273,7 +273,8 @@ SNX_HLE("gx2", GX2SetViewport) {
     const float x = hle::ArgF32(cpu, 0), y = hle::ArgF32(cpu, 1);
     const float w = hle::ArgF32(cpu, 2), h = hle::ArgF32(cpu, 3);
     const float n = hle::ArgF32(cpu, 4), f = hle::ArgF32(cpu, 5);
-    const uint32_t vp[6] = {F2U(w * 0.5f), F2U(x + w * 0.5f), F2U(h * 0.5f), F2U(y + h * 0.5f),
+    // GX2InitViewportReg: y is scaled by -h/2 (window y grows downwards).
+    const uint32_t vp[6] = {F2U(w * 0.5f), F2U(x + w * 0.5f), F2U(h * -0.5f), F2U(y + h * 0.5f),
                             F2U((f - n) * 0.5f), F2U((f + n) * 0.5f)};
     const uint32_t z[2] = {F2U(std::min(n, f)), F2U(std::max(n, f))};
     Emit([&](Writer& wr) {
@@ -823,6 +824,7 @@ SNX_HLE("gx2", GX2SetDefaultState) {
         w.SetContextReg(reg::PA_SU_SC_MODE_CNTL, 0);
         w.SetContextReg(reg::CB_COLOR_CONTROL, 0);
         w.SetContextReg(reg::PA_CL_VTE_CNTL, 0x43F);
+        w.SetContextReg(reg::PA_CL_CLIP_CNTL, 1u << 24);   // rasterizer + z clip on, no HalfZ
     });
 }
 
@@ -841,9 +843,28 @@ SNX_HLE("gx2", GX2SetSurfaceSwizzle) {}
 SNX_HLE("gx2", GX2DebugTagUserString) {}
 SNX_HLE("gx2", GX2DebugTagUserStringVA) {}
 SNX_HLE("gx2", GX2SetSpecialState) {}
-SNX_HLE("gx2", GX2SetRasterizerClipControl) {}
+namespace {
+// PA_CL_CLIP_CNTL as GX2SetRasterizerClipControlEx writes it. HalfZ
+// (DX_CLIP_SPACE_DEF) is part of the vertex shader identity.
+void SetClipControl(bool rasterizer, bool z_clip, bool half_z) {
+    const uint32_t v = (z_clip ? 0 : (3u << 26)) | (rasterizer ? 0 : (1u << 22)) | (half_z ? (1u << 19) : 0) | (1u << 24);
+    Emit([&](Writer& w) { w.SetContextReg(reg::PA_CL_CLIP_CNTL, v); });
+}
+} // namespace
+
+SNX_HLE("gx2", GX2SetRasterizerClipControl) { SetClipControl(hle::ArgU32(cpu, 0), hle::ArgU32(cpu, 1), false); }
+SNX_HLE("gx2", GX2SetRasterizerClipControlHalfZ) {
+    SetClipControl(hle::ArgU32(cpu, 0), hle::ArgU32(cpu, 1), hle::ArgU32(cpu, 2));
+}
+SNX_HLE("gx2", GX2SetRasterizerClipControlEx) {
+    SetClipControl(hle::ArgU32(cpu, 0), hle::ArgU32(cpu, 1), hle::ArgU32(cpu, 2));
+}
 SNX_HLE("gx2", GX2SetLineWidth) {}
-SNX_HLE("gx2", GX2SetPointSize) {}
+// void GX2SetPointSize(float width, float height): 12.4 fixed point
+SNX_HLE("gx2", GX2SetPointSize) {
+    const uint32_t v = (uint32_t(hle::ArgF32(cpu, 1) * 8.0f) & 0xFFFF) | (uint32_t(hle::ArgF32(cpu, 0) * 8.0f) << 16);
+    Emit([&](Writer& w) { w.SetContextReg(reg::PA_SU_POINT_SIZE, v); });
+}
 SNX_HLE("gx2", GX2GPUTimeToCPUTime) { hle::Return64(cpu, hle::ArgU64(cpu, 0)); }
 SNX_HLE("gx2", GX2QueryBegin) {}
 SNX_HLE("gx2", GX2QueryEnd) {}
