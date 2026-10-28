@@ -18,7 +18,7 @@ renderização em **deko3d**.
 | Threads / sync / tempo / alarms (coreinit → libnx) | ✔ compila; falta teste com código do jogo |
 | FS (`FSOpenFile`… → VFS, `.wua` direto do SD) | ✔ |
 | GX2 → PM4 → deko3d (alvos, clears, estados, draws, scan buffers, compositor) | 🟡 bring-up (sem texturas ainda) |
-| Shaders (harvest → R7xx→GLSL→uam→DKSH offline) | 🟡 infraestrutura pronta, falta o tradutor no PC |
+| Shaders (cache do Cemu → R7xx→GLSL→uam→DKSH no PC) | 🟡 tradutor pronto (6 096 shaders do Splatoon → GLSL); falta empacotar e ligar no renderer |
 | Input (VPAD, giroscópio, toque, tela do GamePad com PiP/mapa/cursor) | ✔ compila; ajuste de eixos no hardware |
 | Áudio (AX → audren) | 🟡 AX silencioso: relógio de frames de 3 ms e vozes; mixer pendente |
 | Código recompilado (RebrewU, perfil `agme-v16` = 96 491 funções, runtime próprio) | 🟡 gera e compila; não testado no console |
@@ -42,6 +42,7 @@ src/input      HID → VPAD, tela do GamePad (DRC)
 src/platform   main do Switch
 src/runtime    interface do código recompilado (CPUState, despacho, paired singles)
 profiles       perfil de funções do Gambit.rpx (agme-v16)
-tools          ferramentas de PC (wua_extract, sarc_tool, rpx_info, derive_entries.py)
+tools          ferramentas de PC (wua_extract, sarc_tool, rpx_info, cemu_shader_cache, latte/ tradutor de shaders)
+third_party    cemu_latte: decompilador de shaders do Cemu (MPL-2.0, só no PC)
 tests          testes de host
 ```

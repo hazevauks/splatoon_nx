@@ -218,8 +218,21 @@ python tools/extract_cemu_dicts.py ../tico-Cemu/src gen-work/cemu   # dicionári
 ```
 
 Cada `.lsh` extraído tem tipo, hashes do Cemu, o estado de registradores
-compactado e os programas (fetch + vertex, ou pixel). Próximos passos:
-decompilar (LatteDecompiler do Cemu) → GLSL → `uam` → `shadercache.bin`.
+compactado e os programas (fetch + vertex, ou pixel).
+
+Depois, decompilar para GLSL e compilar para DKSH:
+
+```bash
+./build-host/latte_translate gen-work/cemu/splatoon_shaders gen-work/cemu/glsl_uam
+DEVKITPRO=/c/msys64/opt/devkitpro bash tools/latte/compile_uam.sh gen-work/cemu/glsl_uam gen-work/cemu/dksh 4
+```
+
+`latte_translate` usa o decompilador do Cemu (`third_party/cemu_latte`,
+MPL-2.0, só no PC) e já escreve GLSL aceito pelo `uam`: o layout de recursos
+do Vulkan sem o `set` (o deko3d liga recursos por estágio) e os builtins de
+vértice/instância com nomes do GL. Falta empacotar no `shadercache.bin` e o
+runtime passar a buscar os shaders pelos hashes do Cemu e a seguir as mesmas
+convenções de binding.
 
 ## CI (GitHub Actions)
 
