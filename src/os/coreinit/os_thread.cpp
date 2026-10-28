@@ -59,10 +59,25 @@ GuestThread* Lookup(uint32_t guest_addr) {
     return it == g_threads.end() ? nullptr : it->second;
 }
 
-// Cafe core N -> Horizon core N (0..2). "Any" lets the kernel balance over 0-2.
+// Cafe core N -> Horizon core N (0..2).
+// Horizon schedules strictly by priority per core with no time slice between
+// equal priorities, so a guest thread busy-waiting on a core starves every
+// other thread whose preferred core it is (Cafe games spin on sead locks
+// expecting the other party on another core). Single-core masks are honoured;
+// multi-core masks get a round-robin preferred core, starting away from the
+// main core (1), instead of all piling onto core 1.
 void ApplyAffinity(Handle h, uint8_t affinity) {
     const u32 mask = affinity & kAffinityAny ? (affinity & kAffinityAny) : kAffinityAny;
-    const s32 preferred = (mask & kAffinityCpu1) ? 1 : (mask & kAffinityCpu0) ? 0 : 2;
+    s32 preferred;
+    if (mask == kAffinityCpu0) preferred = 0;
+    else if (mask == kAffinityCpu1) preferred = 1;
+    else if (mask == kAffinityCpu2) preferred = 2;
+    else {
+        static std::atomic<uint32_t> next{0};
+        static constexpr s32 kOrder[3] = {0, 2, 1};
+        do preferred = kOrder[next.fetch_add(1) % 3];
+        while (!(mask & (1u << preferred)));
+    }
     svcSetThreadCoreMask(h, preferred, mask);
 }
 
@@ -152,11 +167,14 @@ void LogGuestThreadStates() {
         const uint32_t name_ptr = GuestStruct(t)->name;
         const char* name = name_ptr && Mem().IsCommitted(name_ptr, 1) ? Mem().Ptr<const char>(name_ptr) : "";
         char reserve[48] = "";
-        if (c.reserve_valid && Mem().IsCommitted(c.reserve_addr, 4))
-            std::snprintf(reserve, sizeof(reserve), " lwarx 0x%08x=%08x", c.reserve_addr,
-                          Mem().Read<uint32_t>(c.reserve_addr));
-        SNX_INFO("watchdog", "  cpu 0x%08x %-24.24s lr=%08x r1=%08x r3=%08x r30=%08x r31=%08x%s", addr, name, c.lr,
-                 c.r[1], c.r[3], c.r[30], c.r[31], reserve);
+        if (c.reserve_addr && Mem().IsCommitted(c.reserve_addr, 4))
+            std::snprintf(reserve, sizeof(reserve), " lwarx%s 0x%08x=%08x", c.reserve_valid ? "" : "(done)",
+                          c.reserve_addr, Mem().Read<uint32_t>(c.reserve_addr));
+        char at31[24] = "";
+        if (c.r[31] >= 0x10000000u && Mem().IsCommitted(c.r[31], 4))
+            std::snprintf(at31, sizeof(at31), " [r31]=%08x", Mem().Read<uint32_t>(c.r[31]));
+        SNX_INFO("watchdog", "  cpu 0x%08x %-24.24s prio %2d aff %x lr=%08x r1=%08x r3=%08x r30=%08x r31=%08x%s%s",
+                 addr, name, t->cafe_priority, t->affinity, c.lr, c.r[1], c.r[3], c.r[30], c.r[31], at31, reserve);
     }
 }
 uint32_t CurrentThreadGuestAddr() { return tls_thread ? tls_thread->guest_addr : 0; }

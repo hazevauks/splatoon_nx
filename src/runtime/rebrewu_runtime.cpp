@@ -6,6 +6,8 @@
 #include "common/log.h"
 #include "os/hle/hle.h"
 
+#include <switch.h>
+
 #include <atomic>
 #include <cstdlib>
 #include <vector>
@@ -119,6 +121,19 @@ void splatnx_guest_call(CPUState* cpu, uint32_t guest_addr) {
 // guest word. ABA is possible (a store of the same value does not break the
 // reservation) — acceptable for the lock/refcount patterns games use.
 uint32_t rbrew_lwarx(CPUState* cpu, uint32_t addr) {
+    // Spin backoff. Guest spin loops (lwarx until the lock word has the
+    // wanted value) assume the owner runs on another core; Horizon never
+    // time-slices equal priorities, so the owner may be waiting for *this*
+    // core. After many polls of the same word, yield, then sleep briefly.
+    // Kept thread_local so CPUState (and all generated code) is unchanged.
+    thread_local uint32_t spin_addr = 0, spins = 0;
+    if (addr == spin_addr) {
+        if (++spins >= 4096) svcSleepThread(50'000);      // 50 us: lets lower priorities run
+        else if ((spins & 63) == 0) svcSleepThread(-1);   // yield, allow core migration
+    } else {
+        spin_addr = addr;
+        spins = 0;
+    }
     auto* p = reinterpret_cast<uint32_t*>(cpu->mem + addr);
     const uint32_t raw = __atomic_load_n(p, __ATOMIC_ACQUIRE);
     cpu->reserve_addr = addr;
