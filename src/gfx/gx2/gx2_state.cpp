@@ -4,6 +4,7 @@
 #include "common/log.h"
 #include "os/memory/guest_memory.h"
 
+#include <algorithm>
 #include <bit>
 #include <cstring>
 
@@ -43,8 +44,9 @@ uint32_t GpuState::EncodeColorInfo(uint32_t gx2_format, TileMode tile) {
 
 uint32_t GpuState::EncodeSize(uint32_t pitch, uint32_t height) {
     // [9:0] PITCH_TILE_MAX = pitch/8 - 1, [29:10] SLICE_TILE_MAX = pitch*height/64 - 1
-    const uint32_t pitch_tile_max = (pitch / 8) - 1;
-    const uint32_t slice_tile_max = (pitch * height / 64) - 1;
+    // Tiles are 8x8: tiny surfaces (4x4 mips) still take one tile row.
+    const uint32_t pitch_tile_max = (std::max(pitch, 8u) / 8) - 1;
+    const uint32_t slice_tile_max = (std::max(pitch, 8u) * ((std::max(height, 1u) + 7) & ~7u) / 64) - 1;
     return (pitch_tile_max & 0x3FF) | ((slice_tile_max & 0xFFFFF) << 10);
 }
 

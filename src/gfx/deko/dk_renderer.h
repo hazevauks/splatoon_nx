@@ -29,7 +29,9 @@
 
 #include <array>
 #include <functional>
+#include <map>
 #include <memory>
+#include <tuple>
 #include <unordered_map>
 
 namespace splatnx::gfx {
@@ -54,6 +56,7 @@ struct RendererStats {
     // Offline shader cache lookups per draw (both stages found = resolved).
     uint32_t draws_resolved = 0, vs_misses = 0, ps_misses = 0;
     uint32_t draws_issued = 0;   // actually sent to the GPU
+    uint32_t flushes = 0;        // mid-frame submissions (FlushIfLow)
 };
 
 class DkRenderer final : public gx2::GpuBackend {
@@ -97,6 +100,10 @@ private:
     static void CmdBufAddMem(void* userdata, DkCmdBuf cmdbuf, size_t min_req_size);
 
     void BeginFrameIfNeeded();
+    /// Submit what is recorded so far and wait for the GPU when the frame's
+    /// command memory or upload ring is running low (before a draw).
+    void FlushIfLow();
+    void BindDescriptorSets();
     bool CreateImage(DkImage& out, uint32_t w, uint32_t h, DkImageFormat fmt, uint32_t flags,
                      DkImageType type = DkImageType_2D, uint32_t depth = 1);
     bool CreatePlaceholderTextures();
@@ -122,7 +129,11 @@ private:
     DkImage tv_image_{}, drc_image_{};
 
     uint32_t surface_used_ = 0, surface_size_ = 0;
-    std::unordered_map<uint32_t, std::unique_ptr<Surface>> surfaces_;
+    // Keyed by guest address *and* shape: the game aliases render targets of
+    // different sizes/formats on the same memory (MEM1). Contents are not
+    // shared between aliases yet.
+    using SurfaceKey = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>;   // addr, w, h, DkImageFormat
+    std::map<SurfaceKey, std::unique_ptr<Surface>> surfaces_;
 
     static constexpr uint32_t kCmdChunk = 64 * 1024;
     uint32_t cmd_size_ = 0, cmd_cursor_ = 0;          // within the current frame's half

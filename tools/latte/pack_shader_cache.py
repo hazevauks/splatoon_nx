@@ -13,16 +13,24 @@ Format (little-endian):
 Entries are sorted by (type, base, aux) for binary search at load. The meta
 layout is documented in tools/latte/latte_translate.cpp (WriteMeta).
 
-Usage: pack_shader_cache.py <meta dir> <dksh dir> <out shadercache.bin>
+Usage: pack_shader_cache.py <meta dir> <dksh dir> <out shadercache.bin> [<meta dir> <dksh dir> ...]
+Extra pairs add more sources (e.g. translated console harvests); the first
+entry seen for a (type, base, aux) wins.
 """
 import pathlib
 import struct
 import sys
 
 
-def main(meta_dir, dksh_dir, out_path):
-    meta_dir, dksh_dir = pathlib.Path(meta_dir), pathlib.Path(dksh_dir)
-    entries, missing = [], []
+def main(out_path, sources):
+    entries, missing, seen = [], [], set()
+    for meta_dir, dksh_dir in sources:
+        collect(pathlib.Path(meta_dir), pathlib.Path(dksh_dir), entries, missing, seen)
+    entries.sort(key=lambda e: e[:3])
+    write(out_path, entries, missing)
+
+
+def collect(meta_dir, dksh_dir, entries, missing, seen):
     for meta_path in sorted(meta_dir.glob('*.meta')):
         meta = meta_path.read_bytes()
         if meta[:4] != b'SNXM' or struct.unpack_from('<I', meta, 4)[0] != 2:
@@ -32,9 +40,13 @@ def main(meta_dir, dksh_dir, out_path):
         if not dksh_path.exists():
             missing.append(meta_path.stem)
             continue
+        if (shader_type, base, aux) in seen:
+            continue
+        seen.add((shader_type, base, aux))
         entries.append((shader_type, base, aux, meta, dksh_path.read_bytes()))
-    entries.sort(key=lambda e: e[:3])
 
+
+def write(out_path, entries, missing):
     out = bytearray(b'SNXS' + struct.pack('<II', 2, len(entries)))
     for shader_type, base, aux, meta, dksh in entries:
         out += struct.pack('<IQQII', shader_type, base, aux, len(meta), len(dksh)) + meta + dksh
@@ -49,6 +61,7 @@ def main(meta_dir, dksh_dir, out_path):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 4:
+    args = sys.argv[1:]
+    if len(args) < 3 or len(args) % 2 == 0:
         raise SystemExit(__doc__)
-    main(*sys.argv[1:4])
+    main(args[2], [(args[0], args[1])] + [(args[i], args[i + 1]) for i in range(3, len(args), 2)])

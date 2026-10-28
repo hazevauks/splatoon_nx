@@ -38,6 +38,9 @@ SurfaceFormatInfo TranslateSurfaceFormat(uint32_t f) {
     case 0x80E: return {DkImageFormat_R32_Float, 4, false, false};
     case 0x81E: return {DkImageFormat_RG32_Float, 8, false, false};
     case 0x823: return {DkImageFormat_RGBA32_Float, 16, false, false};
+    case 0x122: return {DkImageFormat_RGBA32_Uint, 16, false, false};
+    case 0x11D: return {DkImageFormat_RG32_Uint, 8, false, false};
+    case 0x11F: return {DkImageFormat_RGBA16_Uint, 8, false, false};
     // packed float / 10-bit
     case 0x816: return {DkImageFormat_RG11B10_Float, 4, false, false};
     case 0x019: return {DkImageFormat_RGB10A2_Unorm, 4, false, false};

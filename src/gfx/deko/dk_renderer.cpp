@@ -19,9 +19,11 @@ using namespace gx2::pm4;
 
 namespace {
 
-constexpr uint32_t kSurfacePoolSize = 192u << 20;   // render targets
-constexpr uint32_t kCmdMemSize = 4u << 20;           // 2 x 2 MiB
-constexpr uint32_t kUploadSize = 64u << 20;          // 2 x 32 MiB
+constexpr uint32_t kSurfacePoolSize = 384u << 20;   // render targets
+constexpr uint32_t kCmdMemSize = 16u << 20;          // 2 x 8 MiB
+constexpr uint32_t kUploadSize = 128u << 20;         // 2 x 64 MiB
+// Headroom FlushIfLow keeps for one draw (vertex buffers are re-uploaded whole).
+constexpr uint32_t kCmdHeadroom = 512u << 10, kUploadHeadroom = 16u << 20;
 constexpr uint32_t kShaderArenaSize = 64u << 20;   // all of Splatoon's translated shader code is ~47 MiB
 
 uint32_t AlignUp(uint32_t v, uint32_t a) { return (v + a - 1) & ~(a - 1); }
@@ -149,10 +151,11 @@ void DkRenderer::CmdBufAddMem(void* userdata, DkCmdBuf cmdbuf, size_t min_req_si
     const uint32_t half = self->cmd_size_ / 2;
     const uint32_t chunk = AlignUp(std::max<uint32_t>(kCmdChunk, uint32_t(min_req_size)), DK_CMDMEM_ALIGNMENT);
     if (self->cmd_cursor_ + chunk > half) {
-        // Out of command memory for this frame: the frame is pathological;
-        // a production version flushes mid-frame here.
-        SNX_ERROR("gfx", "command memory exhausted this frame");
-        self->cmd_cursor_ = 0;
+        // FlushIfLow keeps headroom before every draw, so this is one draw
+        // recording more than kCmdHeadroom. Reusing memory the GPU has not
+        // consumed would corrupt commands: stop instead.
+        SNX_ERROR("gfx", "command memory exhausted (%u bytes requested)", uint32_t(min_req_size));
+        diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_OutOfMemory));
     }
     dkCmdBufAddMemory(cmdbuf, self->cmd_mem_, self->frame_slot_ * half + self->cmd_cursor_, chunk);
     self->cmd_cursor_ += chunk;
@@ -166,13 +169,30 @@ void DkRenderer::BeginFrameIfNeeded() {
     upload_cursor_ = 0;
     dkCmdBufClear(cmdbuf_);
     CmdBufAddMem(this, cmdbuf_, kCmdChunk);
-    if (descriptor_mem_) {
-        const DkGpuAddr set = dkMemBlockGetGpuAddr(descriptor_mem_);
-        dkCmdBufBindImageDescriptorSet(cmdbuf_, set, kNumPlaceholders);
-        dkCmdBufBindSamplerDescriptorSet(cmdbuf_, set + kNumPlaceholders * sizeof(DkImageDescriptor), 2);
-    }
+    BindDescriptorSets();
     in_frame_ = true;
     targets_dirty_ = true;
+}
+
+void DkRenderer::BindDescriptorSets() {
+    if (!descriptor_mem_) return;
+    const DkGpuAddr set = dkMemBlockGetGpuAddr(descriptor_mem_);
+    dkCmdBufBindImageDescriptorSet(cmdbuf_, set, kNumPlaceholders);
+    dkCmdBufBindSamplerDescriptorSet(cmdbuf_, set + kNumPlaceholders * sizeof(DkImageDescriptor), 2);
+}
+
+void DkRenderer::FlushIfLow() {
+    if (cmd_cursor_ + kCmdHeadroom <= cmd_size_ / 2 && upload_cursor_ + kUploadHeadroom <= upload_size_ / 2) return;
+    // Busy frame: run what is recorded, then reuse this frame's memory. Draws
+    // re-bind all their state, so nothing has to be replayed.
+    dkQueueSubmitCommands(queue_, dkCmdBufFinishList(cmdbuf_));
+    dkQueueWaitIdle(queue_);
+    dkCmdBufClear(cmdbuf_);
+    cmd_cursor_ = 0;
+    upload_cursor_ = 0;
+    CmdBufAddMem(this, cmdbuf_, kCmdChunk);
+    BindDescriptorSets();
+    ++stats_.flushes;
 }
 
 DkRenderer::UploadAlloc DkRenderer::Upload(uint32_t size, uint32_t align) {
@@ -224,23 +244,20 @@ DkRenderer::Surface* DkRenderer::GetSurface(uint32_t guest_addr, uint32_t pitch,
     // One shape per guest surface whichever path asks for it: GX2 structs
     // (clears, scan copies) and the CB/DB registers (draws) agree on the
     // pitch, and on the height once rounded to the 8-row tile.
-    const uint32_t width = pitch;
-    height = AlignUp(height, 8);
-    auto it = surfaces_.find(guest_addr);
+    const uint32_t width = std::max<uint32_t>(pitch, 8);
+    height = AlignUp(std::max<uint32_t>(height, 1), 8);
     SurfaceFormatInfo fi = TranslateSurfaceFormat(gx2_format);
     if (depth) fi.dk = DepthImageFormat(gx2_format);
     if (fi.dk == DkImageFormat_None) {
-        SNX_WARN("gfx", "unsupported surface format 0x%03x", gx2_format);
+        static std::unordered_map<uint32_t, bool> warned;
+        if (!warned[gx2_format]) {
+            warned[gx2_format] = true;
+            SNX_WARN("gfx", "unsupported surface format 0x%03x", gx2_format);
+        }
         return nullptr;
     }
-    if (it != surfaces_.end()) {
-        Surface* s = it->second.get();
-        if (s->width == width && s->height == height && s->format == fi.dk) return s;
-        // Same memory reused with a different shape: leak the old image (bump
-        // allocator) and create a new one. TODO: real allocator / aliasing.
-        SNX_INFO("gfx", "surface %08x reshaped: %ux%u fmt %d -> %ux%u fmt %d", guest_addr, s->width, s->height,
-                 int(s->format), width, height, int(fi.dk));
-    }
+    const SurfaceKey key{guest_addr, width, height, uint32_t(fi.dk)};
+    if (auto it = surfaces_.find(key); it != surfaces_.end()) return it->second.get();
     auto s = std::make_unique<Surface>();
     const uint32_t flags = DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine | DkImageFlags_HwCompression;
     if (!CreateImage(s->image, width, height, fi.dk, flags)) return nullptr;
@@ -248,7 +265,9 @@ DkRenderer::Surface* DkRenderer::GetSurface(uint32_t guest_addr, uint32_t pitch,
     s->width = width;
     s->height = height;
     Surface* raw = s.get();
-    surfaces_[guest_addr] = std::move(s);
+    surfaces_[key] = std::move(s);
+    if (surfaces_.size() % 32 == 0)
+        SNX_INFO("gfx", "%zu render target shapes, %u MiB used", surfaces_.size(), surface_used_ >> 20);
     return raw;
 }
 
@@ -319,9 +338,9 @@ void DkRenderer::SwapScanBuffers() {
     if (stats_.frames % 300 == 0 && stats_.draws) {
         size_t hits = 0;
         for (const auto& [key, found] : seen_shaders_) hits += found;
-        SNX_INFO("shader", "frame %u: %zu/%zu distinct shaders in cache; draws %u resolved, %u issued, %u VS / %u PS misses",
+        SNX_INFO("shader", "frame %u: %zu/%zu distinct shaders in cache; draws %u resolved, %u issued, %u VS / %u PS misses, %u flushes",
                  stats_.frames, hits, seen_shaders_.size(), stats_.draws_resolved, stats_.draws_issued, stats_.vs_misses,
-                 stats_.ps_misses);
+                 stats_.ps_misses, stats_.flushes);
     }
     const CompositeLayout layout = layout_provider_ ? layout_provider_() : CompositeLayout{};
     const int slot = dkQueueAcquireImage(queue_, swapchain_);
@@ -696,6 +715,7 @@ void DkRenderer::Draw(const GpuState& st, const DrawCall& d, const FetchLayout* 
         ++stats_.draws_skipped;
         return;
     }
+    FlushIfLow();
     const CachedShader vs = shaders_->Find(ShaderStage::Vertex, ids.vertex, regs);
     const CachedShader ps = shaders_->Find(ShaderStage::Pixel, ids.pixel, regs);
     auto program = [&](uint32_t start_reg) {
