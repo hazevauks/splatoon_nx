@@ -31,6 +31,19 @@ BaseHashes ComputeBaseHashes(const uint32_t* regs, const uint8_t* mem);
 uint64_t VertexAuxHash(uint32_t streamout_write_mask, std::span<const uint8_t> texture_units, const uint32_t* regs);
 uint64_t PixelAuxHash(std::span<const uint8_t> texture_units, const uint32_t* regs);
 
+/// GX2InitFetchShaderEx's code generator (Cemu's reproduction of GX2): the
+/// real R600 fetch shader program for guest GX2AttribDescription entries.
+/// The program is part of the shader identity, so it must not be a stub.
+uint32_t FetchShaderSize(uint32_t attribute_count);
+uint32_t BuildFetchShader(uint8_t* program_out, uint32_t attribute_count, const uint8_t* attribute_descriptions,
+                          uint32_t& divisor_count, uint32_t divisors[2]);
+uint32_t FetchShaderResources();
+
+/// GX2InitTextureRegs on a guest GX2Texture, and the 7 SQ_TEX_RESOURCE words
+/// GX2Set*Texture writes for it (Cemu's reproduction of GX2).
+void InitTextureRegs(uint8_t* texture);
+void TextureResourceWords(const uint8_t* texture, uint32_t out[7]);
+
 /// Cemu's compacted register state (1854 words, the .lsh format) for the
 /// harvest of shaders missing from the cache.
 void CompactRegisters(const uint32_t* regs, uint32_t* out_1854);

@@ -11,6 +11,7 @@
 #include "gfx/gx2/gx2_state.h"
 #include "gfx/gx2/gx2_types.h"
 #include "gfx/gx2/pm4.h"
+#include "gfx/latte/shader_identity.h"
 #include "os/hle/hle.h"
 #include "os/memory/guest_memory.h"
 
@@ -544,11 +545,7 @@ SNX_HLE("gx2", GX2SetGeometryShaderOutputRingBuffer) {}
 SNX_HLE("gx2", GX2SetShaderModeEx) {}
 
 // uint32 GX2CalcFetchShaderSizeEx(uint32 attribCount, GX2FetchShaderType, GX2TessellationMode)
-SNX_HLE("gx2", GX2CalcFetchShaderSizeEx) {
-    // We never execute fetch shaders, but the game allocates this much and
-    // the address must be unique per fetch shader (it is our lookup key).
-    hle::Return(cpu, 0x100 + hle::ArgU32(cpu, 0) * 0x10);
-}
+SNX_HLE("gx2", GX2CalcFetchShaderSizeEx) { hle::Return(cpu, gfx::latte::FetchShaderSize(hle::ArgU32(cpu, 0))); }
 
 // void GX2InitFetchShaderEx(GX2FetchShader*, uint8* buffer, uint32 count, const GX2AttribStream*, type, tess)
 SNX_HLE("gx2", GX2InitFetchShaderEx) {
@@ -557,11 +554,21 @@ SNX_HLE("gx2", GX2InitFetchShaderEx) {
     const uint32_t count = hle::ArgU32(cpu, 2);
     const auto* streams = hle::ArgPtr<const AttribStream>(cpu, 3);
     if (!fs) return;
+    // The real program, as GX2 generates it: shader identity (the fetch-shader
+    // key) and the decompiled vertex shaders' attribute layout come from it.
     std::memset(static_cast<void*>(fs), 0, sizeof(FetchShader));
+    uint32_t divisor_count = 0, divisors[2] = {};
+    const uint32_t size = streams ? gfx::latte::BuildFetchShader(Mem().Ptr<uint8_t>(buffer), count,
+                                                             hle::ArgPtr<const uint8_t>(cpu, 3), divisor_count, divisors)
+                                  : 0;
     fs->type = hle::ArgU32(cpu, 4);
-    fs->size = 0x100 + count * 0x10;
+    fs->sq_pgm_resources_fs = gfx::latte::FetchShaderResources();
+    fs->size = size;
     fs->program = buffer;
     fs->attrib_count = count;
+    fs->num_divisors = divisor_count;
+    fs->divisors[0] = divisors[0];
+    fs->divisors[1] = divisors[1];
 
     FetchLayout layout;
     if (streams) layout.streams.assign(streams, streams + count);
@@ -603,21 +610,15 @@ void SetUniformReg(GuestCPU* cpu, uint32_t alu_base) {
 }
 
 void SetTexture(GuestCPU* cpu, uint32_t stage_base) {
-    const auto* tex = hle::ArgPtr<const Texture>(cpu, 0);
+    const uint32_t tex = hle::ArgU32(cpu, 0);
     const uint32_t unit = hle::ArgU32(cpu, 1) & 31;
     if (!tex) return;
-    const Surface& s = tex->surface;
-    // HLE resource encoding (NOT bit-exact R7xx): enough for the backend to
-    // find/upload the image without dereferencing the GX2Texture later.
-    const uint32_t res[1 + kResourceDwords] = {
-        (stage_base + unit) * kResourceDwords,
-        s.image,
-        (uint32_t(s.width) & 0x3FFF) | ((uint32_t(s.height) & 0x3FFF) << 14) | ((uint32_t(s.dim) & 7) << 28),
-        (uint32_t(s.format) & 0xFFF) | ((uint32_t(s.tile_mode) & 0x1F) << 16) | ((uint32_t(s.mip_levels) & 0xF) << 24),
-        s.mipmaps,
-        s.pitch,
-        tex->comp_map,
-        (uint32_t(s.depth) & 0x7FF) | ((uint32_t(s.swizzle) & 0xFFFF) << 16)};
+    // Real SQ_TEX_RESOURCE words (GX2InitTextureRegs stored most of them in
+    // the GX2Texture): shader identity hashes the texture dimension and the
+    // decompiled shaders' texture types come from these registers.
+    uint32_t res[1 + kResourceDwords];
+    res[0] = (stage_base + unit) * kResourceDwords;
+    gfx::latte::TextureResourceWords(Mem().Ptr<const uint8_t>(tex), res + 1);
     Emit([&](Writer& w) { w.Packet3(kSetResource, res); });
 }
 
@@ -642,7 +643,10 @@ SNX_HLE("gx2", GX2SetGeometryTexture) { SetTexture(cpu, kResGsBase); }
 SNX_HLE("gx2", GX2SetPixelSampler) { SetSampler(cpu, kSamplerPsBase); }
 SNX_HLE("gx2", GX2SetVertexSampler) { SetSampler(cpu, kSamplerVsBase); }
 SNX_HLE("gx2", GX2SetGeometrySampler) { SetSampler(cpu, kSamplerGsBase); }
-SNX_HLE("gx2", GX2InitTextureRegs) {}
+// void GX2InitTextureRegs(GX2Texture*) — compute the texture's register words
+SNX_HLE("gx2", GX2InitTextureRegs) {
+    if (const uint32_t tex = hle::ArgU32(cpu, 0)) gfx::latte::InitTextureRegs(Mem().Ptr<uint8_t>(tex));
+}
 
 // --- Sampler word encoding (SQ_TEX_SAMPLER_WORD0..2) ---------------------------
 // WORD0: [2:0] CLAMP_X [5:3] CLAMP_Y [8:6] CLAMP_Z [11:9] XY_MAG_FILTER

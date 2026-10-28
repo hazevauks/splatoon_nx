@@ -96,7 +96,9 @@ endfunction()
 add_library(splatnx_cemu_latte STATIC
     ${CEMU_LATTE_DIR}/Cafe/HW/Latte/Core/FetchShader.cpp
     ${CEMU_LATTE_DIR}/glue/LatteShaderGlue.cpp
-    ${CEMU_LATTE_DIR}/glue/LatteShaderHash.cpp)
+    ${CEMU_LATTE_DIR}/glue/LatteShaderHash.cpp
+    ${CEMU_LATTE_DIR}/glue/GX2FetchShaderGen.cpp
+    ${CEMU_LATTE_DIR}/glue/GX2TextureRegs.cpp)
 splatnx_use_cemu_latte(splatnx_cemu_latte)
 
 # -----------------------------------------------------------------------------

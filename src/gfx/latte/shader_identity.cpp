@@ -10,6 +10,8 @@
 #include "Cafe/HW/Latte/Core/LatteShader.h"
 #include "Cafe/HW/Latte/ISA/RegDefines.h"
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
+#include "glue/GX2FetchShaderGen.h"
+#include "glue/GX2TextureRegs.h"
 #include "glue/LatteShaderHash.h"
 
 // Globals Cemu's fetch-shader parser expects. Vulkan: the offline cache was
@@ -72,6 +74,18 @@ uint64_t VertexAuxHash(uint32_t streamout_write_mask, std::span<const uint8_t> t
 uint64_t PixelAuxHash(std::span<const uint8_t> texture_units, const uint32_t* regs) {
     return cemu_latte::PixelAuxHash(texture_units.data(), uint32_t(texture_units.size()), regs);
 }
+
+uint32_t FetchShaderSize(uint32_t attribute_count) { return cemu_latte::FetchShaderSize(attribute_count); }
+
+uint32_t BuildFetchShader(uint8_t* program_out, uint32_t attribute_count, const uint8_t* attribute_descriptions,
+                          uint32_t& divisor_count, uint32_t divisors[2]) {
+    return cemu_latte::BuildFetchShader(program_out, attribute_count, attribute_descriptions, divisor_count, divisors);
+}
+
+uint32_t FetchShaderResources() { return cemu_latte::FetchShaderResources(); }
+
+void InitTextureRegs(uint8_t* texture) { cemu_latte::InitTextureRegs(texture); }
+void TextureResourceWords(const uint8_t* texture, uint32_t out[7]) { cemu_latte::TextureResourceWords(texture, out); }
 
 void CompactRegisters(const uint32_t* regs, uint32_t* out) {
     for (const auto& r : splatnx::latte::kRegMap)
