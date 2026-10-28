@@ -220,11 +220,32 @@ bool ShaderCache::LoadDksh(const std::string& path, DkShader& out) {
 
 void ShaderCache::Harvest(ShaderStage stage, uint64_t base, const uint32_t* regs,
                           std::span<const uint8_t> fetch_program, std::span<const uint8_t> program) {
-    if (harvest_dir_.empty() || !harvested_.insert(IndexKey(stage, base)).second) return;
+    if (harvest_dir_.empty()) return;
+    // One harvest per state variant, not per base hash: the same program is
+    // translated per combination of the state its aux hash covers (texture
+    // types, alpha test, colour outputs, stream-out), and the first state seen
+    // can be one the game only passes through. The variant key hashes those
+    // registers (a superset of the aux inputs; the translator recomputes aux).
+    const uint32_t res_base = 0xE000 + (stage == ShaderStage::Vertex ? 160u : 0u) * 7;
+    uint64_t variant = 0xcbf29ce484222325ull;
+    auto mix = [&](uint32_t v) { variant = (variant ^ v) * 0x100000001b3ull; };
+    for (uint32_t unit = 0; unit < 18; ++unit) {
+        mix(regs[res_base + unit * 7] & 7);                  // WORD0 DIM
+        mix((regs[res_base + unit * 7 + 4] >> 8) & 3);       // WORD4 NUM_FORMAT_ALL (integer textures)
+    }
+    if (stage == ShaderStage::Pixel) {
+        mix(regs[0xA104]);   // SX_ALPHA_TEST_CONTROL
+        mix(regs[0xA08F]);   // CB_SHADER_MASK
+    } else {
+        mix(regs[0xA2AC]);   // VGT_STRMOUT_EN
+    }
+    variant ^= variant >> 32;
+    if (!harvested_.insert(IndexKey(stage, base) ^ (variant << 16)).second) return;
+    if (++harvest_variants_[IndexKey(stage, base)] > 16) return;   // runaway state: keep the first ones
     mkdir(harvest_dir_.c_str(), 0777);
-    char name[64];
-    std::snprintf(name, sizeof(name), "/%s_%016llx.lsh", stage == ShaderStage::Vertex ? "vs" : "ps",
-                  (unsigned long long)base);
+    char name[80];
+    std::snprintf(name, sizeof(name), "/%s_%016llx_%08x.lsh", stage == ShaderStage::Vertex ? "vs" : "ps",
+                  (unsigned long long)base, uint32_t(variant));
     std::FILE* f = std::fopen((harvest_dir_ + name).c_str(), "wb");
     if (!f) return;
     // .lsh as written by tools/cemu_shader_cache.cpp; aux 0 = unknown (the

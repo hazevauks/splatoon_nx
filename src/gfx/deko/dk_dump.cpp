@@ -7,6 +7,8 @@
 
 #include "common/log.h"
 
+#include <switch.h>
+
 #include <sys/stat.h>
 
 #include <algorithm>
@@ -76,7 +78,9 @@ void DkRenderer::DumpImage(const DkImage& image, DkImageFormat format, uint32_t 
     if (!dump_mem_) {
         DkMemBlockMaker maker;
         dkMemBlockMakerDefaults(&maker, device_, kDumpMax * kDumpMax * 4);
-        maker.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached | DkMemBlockFlags_Image;
+        // CPU-cached for fast reads (byte reads of uncached memory took seconds
+        // per image); the CPU cache is invalidated after each GPU write.
+        maker.flags = DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuUncached | DkMemBlockFlags_Image;
         dump_mem_ = dkMemBlockCreate(&maker);
         if (!dump_mem_) return;
     }
@@ -99,8 +103,10 @@ void DkRenderer::DumpImage(const DkImage& image, DkImageFormat format, uint32_t 
     dkCmdBufBarrier(cmdbuf_, DkBarrier_Full, DkInvalidateFlags_Image);
     dkCmdBufBlitImage(cmdbuf_, &src, &rect, &dst, &rect, 0, 0);
     Flush();   // submit and wait: the pixels are in dump_mem_ now
+    void* pixels = dkMemBlockGetCpuAddr(dump_mem_);
+    armDCacheFlush(pixels, size_t(lm.pitchStride) * h);   // drop stale CPU cache lines
     const std::string path = dump_dir_ + "/" + name + ".tga";
-    if (WriteTga(path, static_cast<const uint8_t*>(dkMemBlockGetCpuAddr(dump_mem_)), w, h, lm.pitchStride))
+    if (WriteTga(path, static_cast<const uint8_t*>(pixels), w, h, lm.pitchStride))
         SNX_INFO("dump", "wrote %s (%ux%u)", path.c_str(), w, h);
 }
 

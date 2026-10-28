@@ -94,8 +94,8 @@ public:
     /// register state (`regs`, 0x10000 dwords). Misses return an empty result.
     CachedShader Find(ShaderStage stage, uint64_t base, const uint32_t* regs);
 
-    /// Record a missing shader once per (stage, base): write its programs and
-    /// compacted register state as <harvest dir>/<vs|ps>_<base>.lsh.
+    /// Record a missing shader once per (stage, base, state variant): write its
+    /// programs and compacted register state as <harvest dir>/<vs|ps>_<base>_<variant>.lsh.
     void Harvest(ShaderStage stage, uint64_t base, const uint32_t* regs, std::span<const uint8_t> fetch_program,
                  std::span<const uint8_t> program);
 
@@ -122,6 +122,7 @@ private:
     std::unordered_map<uint64_t, std::vector<uint32_t>> by_base_;   // IndexKey -> entry indices
     std::vector<std::unique_ptr<std::vector<uint8_t>>> controls_;   // control sections must stay alive
     std::unordered_set<uint64_t> harvested_;
+    std::unordered_map<uint64_t, uint32_t> harvest_variants_;   // per (stage, base)
     std::string harvest_dir_;
 };
 
