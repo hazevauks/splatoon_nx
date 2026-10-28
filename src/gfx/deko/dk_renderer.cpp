@@ -246,7 +246,7 @@ static DkImageFormat DepthImageFormat(uint32_t gx2_format) {
 }
 
 DkRenderer::Surface* DkRenderer::GetSurface(uint32_t guest_addr, uint32_t pitch, uint32_t height, uint32_t gx2_format,
-                                            bool depth) {
+                                            bool depth, bool create) {
     // One shape per guest surface whichever path asks for it: GX2 structs
     // (clears, scan copies) and the CB/DB registers (draws) agree on the
     // pitch, and on the height once rounded to the 8-row tile.
@@ -264,6 +264,7 @@ DkRenderer::Surface* DkRenderer::GetSurface(uint32_t guest_addr, uint32_t pitch,
     }
     const SurfaceKey key{guest_addr, width, height, uint32_t(fi.dk)};
     if (auto it = surfaces_.find(key); it != surfaces_.end()) return it->second.get();
+    if (!create) return nullptr;
     auto s = std::make_unique<Surface>();
     const uint32_t flags = DkImageFlags_UsageRender | DkImageFlags_Usage2DEngine | DkImageFlags_HwCompression;
     if (!CreateImage(s->image, width, height, fi.dk, flags)) return nullptr;
@@ -327,6 +328,37 @@ void DkRenderer::CopyToScanBuffer(const ColorBuffer& cb, ScanTarget target) {
     // Same row order as scan-out (upper-left origin device).
     dkCmdBufBlitImage(cmdbuf_, &src, &src_rect, &dst, &dst_rect, DkBlitFlag_FilterLinear, 0);
     ++stats_.scan_copies;
+}
+
+void DkRenderer::CopySurface(const gx2::Surface& src, uint32_t src_mip, uint32_t src_slice, const gx2::Surface& dst,
+                             uint32_t dst_mip, uint32_t dst_slice) {
+    // GPU-side copies between surfaces the game rendered (render targets):
+    // the destination becomes a render-target image too, so sampling it finds
+    // the copied pixels. Sources that were never rendered live in guest
+    // memory and are picked up by the texture path instead.
+    BeginFrameIfNeeded();
+    static uint32_t skipped = 0;
+    const bool depth = uint32_t(src.use) & 4;   // GX2_SURFACE_USE_DEPTH_BUFFER
+    if (src_mip || src_slice || dst_mip || dst_slice) {
+        if (skipped++ < 16) SNX_WARN("gfx", "GX2CopySurface mip/slice %u/%u -> %u/%u not supported", src_mip, src_slice, dst_mip, dst_slice);
+        return;
+    }
+    Surface* s = GetSurface(src.image, Pitch(src), src.height, src.format, depth, false);
+    if (!s) return;
+    Surface* d = GetSurface(dst.image, Pitch(dst), dst.height, dst.format, depth);
+    if (!d || d == s) return;
+    DkImageView sv, dv;
+    dkImageViewDefaults(&sv, &s->image);
+    dkImageViewDefaults(&dv, &d->image);
+    const DkImageRect sr = Rect(0, 0, std::min<uint32_t>(src.width, s->width), std::min<uint32_t>(src.height, s->height));
+    const DkImageRect dr = Rect(0, 0, std::min<uint32_t>(dst.width, d->width), std::min<uint32_t>(dst.height, d->height));
+    dkCmdBufBarrier(cmdbuf_, DkBarrier_Full, DkInvalidateFlags_Image);
+    if (s->format == d->format && sr.width == dr.width && sr.height == dr.height)
+        dkCmdBufCopyImage(cmdbuf_, &sv, &sr, &dv, &dr, 0);
+    else if (!depth)
+        dkCmdBufBlitImage(cmdbuf_, &sv, &sr, &dv, &dr, DkBlitFlag_FilterLinear, 0);
+    rt_written_ = true;
+    targets_dirty_ = true;
 }
 
 void DkRenderer::FillScanBuffer(ScanTarget target, float r, float g, float b) {
@@ -458,7 +490,14 @@ void DkRenderer::ApplyFixedFunction(const GpuState& st) {
     rs.cullMode = cull_front && cull_back ? DkFace_FrontAndBack : cull_front ? DkFace_Front : cull_back ? DkFace_Back : DkFace_None;
     rs.frontFace = (mode & 4) ? DkFrontFace_CW : DkFrontFace_CCW;
     rs.rasterizerEnable = !((st.Reg(reg::PA_CL_CLIP_CNTL) >> 22) & 1);   // DX_RASTERIZATION_KILL
+    // POLY_OFFSET_FRONT_ENABLE: Cemu uses the front values for all faces.
+    const bool poly_offset = (mode >> 11) & 1;
+    rs.depthBiasEnableMask = poly_offset ? 7 : 0;
     dkCmdBufBindRasterizerState(cmdbuf_, &rs);
+    if (poly_offset)
+        dkCmdBufSetDepthBias(cmdbuf_, st.RegF(reg::PA_SU_POLY_OFFSET_FRONT_SCALE + 1),
+                             st.RegF(reg::PA_SU_POLY_OFFSET_CLAMP),
+                             st.RegF(reg::PA_SU_POLY_OFFSET_FRONT_SCALE) / 16.0f);
 
     // Depth / stencil (DB_DEPTH_CONTROL)
     const uint32_t dc = st.Reg(reg::DB_DEPTH_CONTROL);
@@ -478,6 +517,12 @@ void DkRenderer::ApplyFixedFunction(const GpuState& st) {
     ds.stencilBackPassOp = backface ? StencilOp(dc >> 26) : ds.stencilFrontPassOp;
     ds.stencilBackDepthFailOp = backface ? StencilOp(dc >> 29) : ds.stencilFrontDepthFailOp;
     dkCmdBufBindDepthStencilState(cmdbuf_, &ds);
+    if (ds.stencilTestEnable) {
+        // DB_STENCILREFMASK(_BF): [7:0] ref, [15:8] compare mask, [23:16] write mask
+        const uint32_t f = st.Reg(reg::DB_STENCILREFMASK), b = backface ? st.Reg(reg::DB_STENCILREFMASK_BF) : f;
+        dkCmdBufSetStencil(cmdbuf_, DkFace_Front, uint8_t(f >> 16), uint8_t(f), uint8_t(f >> 8));
+        dkCmdBufSetStencil(cmdbuf_, DkFace_Back, uint8_t(b >> 16), uint8_t(b), uint8_t(b >> 8));
+    }
 
     // Colour / blending (CB_COLOR_CONTROL, CB_BLENDn_CONTROL, CB_TARGET_MASK)
     const uint32_t cc = st.Reg(reg::CB_COLOR_CONTROL);

@@ -109,6 +109,7 @@ inline constexpr uint32_t CB_COLOR_CONTROL = 0xA202;
 inline constexpr uint32_t PA_CL_CLIP_CNTL = 0xA204;
 inline constexpr uint32_t PA_SU_SC_MODE_CNTL = 0xA205;
 inline constexpr uint32_t PA_SU_POINT_SIZE = 0xA280;
+inline constexpr uint32_t PA_SU_POLY_OFFSET_CLAMP = 0xA37F;   // then FRONT_SCALE/OFFSET, BACK_SCALE/OFFSET
 inline constexpr uint32_t SQ_PGM_START_PS = 0xA210;
 inline constexpr uint32_t SQ_PGM_RESOURCES_PS = 0xA214;
 inline constexpr uint32_t SQ_PGM_EXPORTS_PS = 0xA215;

@@ -869,6 +869,78 @@ void SetClipControl(bool rasterizer, bool z_clip, bool half_z) {
 }
 } // namespace
 
+// --- Pre-built register state (GX2Set*Reg) -----------------------------------
+// Splatoon builds these structs itself (it imports no GX2Init*Reg): the words
+// are Latte register values, written as GX2 does (Cemu's GX2_State.cpp).
+namespace {
+uint32_t RegWord(GuestCPU* cpu, uint32_t offset) { return load_be<uint32_t>(hle::ArgPtr<const uint8_t>(cpu, 0) + offset); }
+} // namespace
+// GX2ColorControlReg { CB_COLOR_CONTROL }
+SNX_HLE("gx2", GX2SetColorControlReg) {
+    const uint32_t v = RegWord(cpu, 0);
+    Emit([&](Writer& w) { w.SetContextReg(reg::CB_COLOR_CONTROL, v); });
+}
+// GX2BlendControlReg { u32 target, CB_BLENDn_CONTROL }
+SNX_HLE("gx2", GX2SetBlendControlReg) {
+    const uint32_t target = RegWord(cpu, 0) & 7, v = RegWord(cpu, 4);
+    Emit([&](Writer& w) { w.SetContextReg(reg::CB_BLEND0_CONTROL + target, v); });
+}
+// GX2DepthStencilControlReg { DB_DEPTH_CONTROL }
+SNX_HLE("gx2", GX2SetDepthStencilControlReg) {
+    const uint32_t v = RegWord(cpu, 0);
+    Emit([&](Writer& w) { w.SetContextReg(reg::DB_DEPTH_CONTROL, v); });
+}
+// GX2AlphaTestReg { SX_ALPHA_TEST_CONTROL, SX_ALPHA_REF }
+SNX_HLE("gx2", GX2SetAlphaTestReg) {
+    const uint32_t control = RegWord(cpu, 0), ref = RegWord(cpu, 4);
+    Emit([&](Writer& w) {
+        w.SetContextReg(reg::SX_ALPHA_TEST_CONTROL, control);
+        w.SetContextReg(reg::SX_ALPHA_REF, ref);
+    });
+}
+// GX2PolygonOffsetReg { FRONT_SCALE, FRONT_OFFSET, BACK_SCALE, BACK_OFFSET, CLAMP }
+SNX_HLE("gx2", GX2SetPolygonOffsetReg) {
+    const uint32_t v[4] = {RegWord(cpu, 0), RegWord(cpu, 4), RegWord(cpu, 8), RegWord(cpu, 12)};
+    const uint32_t clamp = RegWord(cpu, 16);
+    Emit([&](Writer& w) {
+        w.SetRegs(kSetContextReg, kContextBase, reg::PA_SU_POLY_OFFSET_FRONT_SCALE, v);
+        w.SetContextReg(reg::PA_SU_POLY_OFFSET_CLAMP, clamp);
+    });
+}
+// GX2StencilMaskReg { DB_STENCILREFMASK, DB_STENCILREFMASK_BF }
+SNX_HLE("gx2", GX2SetStencilMaskReg) {
+    const uint32_t front = RegWord(cpu, 0), back = RegWord(cpu, 4);
+    Emit([&](Writer& w) {
+        w.SetContextReg(reg::DB_STENCILREFMASK, front);
+        w.SetContextReg(reg::DB_STENCILREFMASK_BF, back);
+    });
+}
+// GX2TargetChannelMaskReg { CB_TARGET_MASK }
+SNX_HLE("gx2", GX2SetTargetChannelMasksReg) {
+    const uint32_t v = RegWord(cpu, 0);
+    Emit([&](Writer& w) { w.SetContextReg(reg::CB_TARGET_MASK, v); });
+}
+// GX2BlendConstantColorReg { CB_BLEND_RED, GREEN, BLUE, ALPHA }
+SNX_HLE("gx2", GX2SetBlendConstantColorReg) {
+    const uint32_t v[4] = {RegWord(cpu, 0), RegWord(cpu, 4), RegWord(cpu, 8), RegWord(cpu, 12)};
+    Emit([&](Writer& w) { w.SetRegs(kSetContextReg, kContextBase, reg::CB_BLEND_RED, v); });
+}
+// void GX2SetClearDepthStencil(GX2DepthBuffer*, float depth, uint8 stencil): the
+// values GX2ClearBuffers* use later live in the depth buffer struct.
+SNX_HLE("gx2", GX2SetClearDepthStencil) {
+    auto* db = hle::ArgPtr<DepthBuffer>(cpu, 0);
+    if (!db) return;
+    db->depth_clear = hle::ArgF32(cpu, 0);
+    db->stencil_clear = hle::ArgU32(cpu, 1) & 0xFF;
+}
+
+// void GX2CopySurface(GX2Surface* src, uint32 srcMip, uint32 srcSlice, GX2Surface* dst, uint32 dstMip, uint32 dstSlice)
+SNX_HLE("gx2", GX2CopySurface) {
+    const uint32_t body[6] = {hle::ArgU32(cpu, 0), hle::ArgU32(cpu, 1), hle::ArgU32(cpu, 2),
+                              hle::ArgU32(cpu, 3), hle::ArgU32(cpu, 4), hle::ArgU32(cpu, 5)};
+    Emit([&](Writer& w) { w.Packet3(kHleCopySurface, body); });
+}
+
 SNX_HLE("gx2", GX2SetRasterizerClipControl) { SetClipControl(hle::ArgU32(cpu, 0), hle::ArgU32(cpu, 1), false); }
 SNX_HLE("gx2", GX2SetRasterizerClipControlHalfZ) {
     SetClipControl(hle::ArgU32(cpu, 0), hle::ArgU32(cpu, 1), hle::ArgU32(cpu, 2));

@@ -88,6 +88,8 @@ public:
     void ClearColor(const gx2::ColorBuffer& cb, const float rgba[4]) override;
     void ClearDepthStencil(const gx2::DepthBuffer& db, uint32_t flags, float depth, uint8_t stencil) override;
     void CopyToScanBuffer(const gx2::ColorBuffer& cb, gx2::ScanTarget target) override;
+    void CopySurface(const gx2::Surface& src, uint32_t src_mip, uint32_t src_slice, const gx2::Surface& dst,
+                     uint32_t dst_mip, uint32_t dst_slice) override;
     void SwapScanBuffers() override;
     void Invalidate(uint32_t mode, uint32_t addr, uint32_t size) override;
 
@@ -116,7 +118,8 @@ private:
     bool CreateImage(DkImage& out, uint32_t w, uint32_t h, DkImageFormat fmt, uint32_t flags,
                      DkImageType type = DkImageType_2D, uint32_t depth = 1);
     bool CreatePlaceholderTextures();
-    Surface* GetSurface(uint32_t guest_addr, uint32_t pitch, uint32_t height, uint32_t gx2_format, bool depth);
+    Surface* GetSurface(uint32_t guest_addr, uint32_t pitch, uint32_t height, uint32_t gx2_format, bool depth,
+                        bool create = true);
     UploadAlloc Upload(uint32_t size, uint32_t align);
     void BindTargets(const gx2::GpuState& state);
     void ApplyFixedFunction(const gx2::GpuState& state);

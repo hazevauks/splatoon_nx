@@ -111,6 +111,8 @@ public:
     virtual void ClearColor(const ColorBuffer& cb, const float rgba[4]) = 0;
     virtual void ClearDepthStencil(const DepthBuffer& db, uint32_t flags, float depth, uint8_t stencil) = 0;
     virtual void CopyToScanBuffer(const ColorBuffer& cb, ScanTarget target) = 0;
+    virtual void CopySurface(const Surface& src, uint32_t src_mip, uint32_t src_slice, const Surface& dst,
+                             uint32_t dst_mip, uint32_t dst_slice) = 0;
     virtual void SwapScanBuffers() = 0;
     virtual void Invalidate(uint32_t mode, uint32_t addr, uint32_t size) = 0;
 };

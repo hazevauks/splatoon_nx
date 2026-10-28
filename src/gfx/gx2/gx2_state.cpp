@@ -264,6 +264,12 @@ void Processor::ExecType3(uint8_t opcode, std::span<const uint32_t> body, int de
         if (cb) backend_.CopyToScanBuffer(*cb, ScanTarget(W(body, 1)));
         break;
     }
+    case kHleCopySurface: {
+        const auto* src = mem.Ptr<const Surface>(W(body, 0));
+        const auto* dst = mem.Ptr<const Surface>(W(body, 3));
+        if (src && dst) backend_.CopySurface(*src, W(body, 1), W(body, 2), *dst, W(body, 4), W(body, 5));
+        break;
+    }
     case kHleSwapScanBuffers: backend_.SwapScanBuffers(); break;
     case kHleInvalidate: backend_.Invalidate(W(body, 0), W(body, 1), W(body, 2)); break;
 

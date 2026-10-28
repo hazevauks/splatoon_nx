@@ -376,7 +376,17 @@ DkResHandle DkRenderer::ResolveTexture(const GpuState& st, bool vertex, const Sh
         if (rt_written_) texture_uploads_pending_ = true;   // barrier before sampling it
         ++stats_.rt_textures;
     } else if (Texture* tex = GetTexture(info)) {
-        image_id = ImageDescriptor(&tex->image, tex->type, info, DkImageFormat_None);
+        latte::TextureInfo view = info;
+        if (tex->type == DkImageType_CubemapArray) {
+            // GX2 leaves the view at 1 slice for cube maps; the sampler needs
+            // whole cubes (a 1-layer cube view is an invalid descriptor).
+            view.first_layer = 0;
+            view.num_layers = std::max(6u, info.depth / 6 * 6);
+        } else if (tex->type == DkImageType_3D || tex->type == DkImageType_1D || tex->type == DkImageType_2D) {
+            view.first_layer = 0;
+            view.num_layers = 1;
+        }
+        image_id = ImageDescriptor(&tex->image, tex->type, view, DkImageFormat_None);
     }
     if (image_id == UINT32_MAX) {
         if (next_image_descriptor_ >= kMaxImageDescriptors) {
