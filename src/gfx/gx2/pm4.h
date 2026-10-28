@@ -41,6 +41,13 @@ enum Opcode : uint8_t {
     kWaitRegMem = 0x3C,
     kMemWrite = 0x3D,
     kSurfaceSync = 0x43,
+    kLoadConfigReg = 0x60,     // shadow area addr, wait, (reg offset, count)...
+    kLoadContextReg = 0x61,
+    kLoadAluConst = 0x62,
+    kLoadBoolConst = 0x63,
+    kLoadLoopConst = 0x64,
+    kLoadResource = 0x65,
+    kLoadSampler = 0x66,
     kEventWrite = 0x46,
     kEventWriteEop = 0x47,
     kSetConfigReg = 0x68,

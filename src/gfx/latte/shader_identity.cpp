@@ -11,6 +11,7 @@
 #include "Cafe/HW/Latte/ISA/RegDefines.h"
 #include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "glue/GX2FetchShaderGen.h"
+#include "glue/GX2ContextState.h"
 #include "glue/GX2SurfaceCalc.h"
 #include "glue/GX2TextureRegs.h"
 #include "glue/LatteShaderHash.h"
@@ -132,6 +133,11 @@ uint32_t FetchShaderResources() { return cemu_latte::FetchShaderResources(); }
 
 void InitTextureRegs(uint8_t* texture) { cemu_latte::InitTextureRegs(texture); }
 void CalcSurfaceSizeAndAlignment(uint8_t* surface) { cemu_latte::CalcSurfaceSizeAndAlignment(surface); }
+uint32_t BuildContextStateRestore(uint32_t state_addr, uint32_t* out) {
+    static_assert(kContextStateSize == cemu_latte::kContextStateSize &&
+                  kContextStateLoadDLOffset == cemu_latte::kContextStateLoadDLOffset);
+    return cemu_latte::BuildContextStateRestore(state_addr, out);
+}
 void TextureResourceWords(const uint8_t* texture, uint32_t out[7]) { cemu_latte::TextureResourceWords(texture, out); }
 
 void CompactRegisters(const uint32_t* regs, uint32_t* out) {

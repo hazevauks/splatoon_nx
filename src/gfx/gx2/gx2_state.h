@@ -130,8 +130,14 @@ public:
 private:
     void ExecType3(uint8_t opcode, std::span<const uint32_t> body, int depth);
     void SetRange(uint32_t base, std::span<const uint32_t> body);
+    void LoadRange(uint32_t base, std::span<const uint32_t> body);
 
     GpuBackend& backend_;
+    // Register shadowing (GX2ContextState): CONTEXT_CONTROL 0x80000077 makes
+    // SET_* writes also land in the shadow memory IT_LOAD_* assigned to each
+    // register, so switching context states restores the whole register set.
+    uint32_t context_control_ = 0;
+    std::vector<uint32_t> shadow_addr_ = std::vector<uint32_t>(0x10000, 0);
     GpuState state_;
     std::unordered_map<uint32_t, FetchLayout> fetch_layouts_;
 };

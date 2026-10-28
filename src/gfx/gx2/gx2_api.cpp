@@ -797,53 +797,79 @@ SNX_HLE("gx2", GX2CopyDisplayList) {
     if (src) Emit([&](Writer& w) { w.Raw(src, bytes); });
 }
 
-// void GX2PatchDisplayList(void* list, GX2PatchShaderType, uint32 byteOffset, void* shader)
-// The dword at `byteOffset` is the shader-start register value of a
-// SET_CONTEXT_REG packet; replace it with the new shader's program address.
-SNX_HLE("gx2", GX2PatchDisplayList) {
-    const uint32_t list = hle::ArgU32(cpu, 0), type = hle::ArgU32(cpu, 1);
-    const uint32_t offset = hle::ArgU32(cpu, 2), shader = hle::ArgU32(cpu, 3);
-    uint32_t program = 0, size = 0;
-    switch (type) {
-    case 1:
-        program = Mem().Read<uint32_t>(shader + offsetof(FetchShader, program));
-        size = Mem().Read<uint32_t>(shader + offsetof(FetchShader, size));
-        break;
-    case 2:
-        program = Mem().Read<uint32_t>(shader + offsetof(VertexShader, program));
-        size = Mem().Read<uint32_t>(shader + offsetof(VertexShader, size));
-        break;
-    case 5:
-        program = Mem().Read<uint32_t>(shader + offsetof(PixelShader, program));
-        size = Mem().Read<uint32_t>(shader + offsetof(PixelShader, size));
-        break;
-    default:   // 3 = geometry copy shader, 4 = geometry shader: not translated yet
-        SNX_WARN("gx2", "GX2PatchDisplayList: unsupported patch type %u", type);
-        return;
-    }
-    NoteProgram(program, size);
-    Mem().Write<uint32_t>(list + offset, program >> 8);
-}
-
-// Context state shadowing (save/restore of the whole register file). Our
-// processor keeps state across lists, so these are accepted as no-ops for
-// now. TODO: snapshot GpuState into a host-side table keyed by the address.
-SNX_HLE("gx2", GX2SetupContextStateEx) {}
-SNX_HLE("gx2", GX2SetContextState) {}
-SNX_HLE("gx2", GX2GetContextStateDisplayList) {
-    if (hle::ArgU32(cpu, 1)) Mem().Write<uint32_t>(hle::ArgU32(cpu, 1), 0);
-    if (hle::ArgU32(cpu, 2)) Mem().Write<uint32_t>(hle::ArgU32(cpu, 2), 0);
-}
-SNX_HLE("gx2", GX2SetDefaultState) {
-    Emit([](Writer& w) {
-        w.SetContextReg(reg::CB_TARGET_MASK, 0xF);
-        w.SetContextReg(reg::DB_DEPTH_CONTROL, (3u << 4) | 0x6);   // LEQUAL, test+write
-        w.SetContextReg(reg::PA_SU_SC_MODE_CNTL, 0);
-        w.SetContextReg(reg::CB_COLOR_CONTROL, 0);
-        w.SetContextReg(reg::PA_CL_VTE_CNTL, 0x43F);
-        w.SetContextReg(reg::PA_CL_CLIP_CNTL, 1u << 24);   // rasterizer + z clip on, no HalfZ
+// --- Context states (GX2ContextState) -------------------------------------------
+// GX2 keeps whole register sets in context states: CONTEXT_CONTROL turns on
+// register shadowing and IT_LOAD_* loads a state's shadow areas, so every
+// later register write is mirrored into the current state and switching
+// states restores textures, samplers, render state and constants (the PM4
+// processor implements both). Packets as Cemu's GX2_ContextState.cpp.
+namespace {
+void EmitDwords(const uint32_t* dwords, uint32_t count) {
+    Emit([&](Writer& w) {
+        for (uint32_t i = 0; i < count; ++i) w.Dword(dwords[i]);
     });
 }
+
+// GX2SetDefaultState (Cemu's GX2_ContextState.cpp values).
+void SetDefaultState() {
+    Emit([](Writer& w) {
+        w.SetContextReg(reg::PA_CL_VTE_CNTL, 0x43F);
+        w.SetContextReg(reg::DB_DEPTH_CONTROL, (1u << 4) | 0x6);   // LESS, test + write, no stencil
+        w.SetContextReg(reg::SX_ALPHA_TEST_CONTROL, 1);            // disabled, LESS
+        w.SetContextReg(reg::SX_ALPHA_REF, 0);
+        w.SetContextReg(reg::PA_SU_SC_MODE_CNTL, 0);
+        const uint32_t poly_offset[4] = {0, 0, 0, 0};
+        w.SetRegs(kSetContextReg, kContextBase, reg::PA_SU_POLY_OFFSET_FRONT_SCALE, poly_offset);
+        w.SetContextReg(reg::PA_SU_POLY_OFFSET_CLAMP, 0);
+        w.SetContextReg(reg::CB_TARGET_MASK, 0xFFFFFFFFu);
+        const uint32_t blend_const[4] = {0, 0, 0, 0};
+        w.SetRegs(kSetContextReg, kContextBase, reg::CB_BLEND_RED, blend_const);
+        w.SetContextReg(reg::PA_SU_POINT_SIZE, (8u << 16) | 8u);   // 1.0 x 1.0
+        w.SetContextReg(reg::CB_COLOR_CONTROL, 0xCCu << 16);       // ROP3 copy, no blending, writes on
+        w.SetContextReg(reg::PA_CL_CLIP_CNTL, 1u << 24);           // rasterizer + z clip on, no HalfZ
+        w.SetContextReg(reg::DB_DEPTH_CLEAR, F2U(1.0f));
+    });
+}
+} // namespace
+
+// void GX2SetupContextStateEx(GX2ContextState*, BOOL profiling)
+SNX_HLE("gx2", GX2SetupContextStateEx) {
+    const uint32_t state = hle::ArgU32(cpu, 0);
+    if (!state) return;
+    std::memset(Mem().Ptr<uint8_t>(state), 0, gfx::latte::kContextStateSize);
+    Mem().Write<uint32_t>(state + 0x9800, hle::ArgU32(cpu, 1) & 1);
+    uint32_t restore[gfx::latte::kContextStateLoadDLCapacity / 4];
+    const uint32_t n = gfx::latte::BuildContextStateRestore(state, restore);
+    EmitDwords(restore, n);   // all shadowed registers start at zero, as on GX2
+    SetDefaultState();        // ...and are then set to the defaults, mirrored into the state
+    // The restore packets also live in the state as a display list
+    // (GX2GetContextStateDisplayList).
+    for (uint32_t i = 0; i < n; ++i)
+        Mem().Write<uint32_t>(state + gfx::latte::kContextStateLoadDLOffset + i * 4, restore[i]);
+    Mem().Write<uint32_t>(state + gfx::latte::kContextStateLoadDLSizeOffset, n * 4);
+}
+
+// void GX2SetContextState(GX2ContextState*): NULL disables shadowing.
+SNX_HLE("gx2", GX2SetContextState) {
+    const uint32_t state = hle::ArgU32(cpu, 0);
+    if (!state) {
+        const uint32_t off[3] = {Type3(kContextControl, 2), 0x80000000u, 0x80000000u};
+        EmitDwords(off, 3);
+        return;
+    }
+    uint32_t restore[gfx::latte::kContextStateLoadDLCapacity / 4];
+    EmitDwords(restore, gfx::latte::BuildContextStateRestore(state, restore));
+}
+
+// void GX2GetContextStateDisplayList(GX2ContextState*, void** list, uint32* size)
+SNX_HLE("gx2", GX2GetContextStateDisplayList) {
+    const uint32_t state = hle::ArgU32(cpu, 0);
+    if (hle::ArgU32(cpu, 1)) Mem().Write<uint32_t>(hle::ArgU32(cpu, 1), state ? state + gfx::latte::kContextStateLoadDLOffset : 0);
+    if (hle::ArgU32(cpu, 2))
+        Mem().Write<uint32_t>(hle::ArgU32(cpu, 2), state ? Mem().Read<uint32_t>(state + gfx::latte::kContextStateLoadDLSizeOffset) : 0);
+}
+
+SNX_HLE("gx2", GX2SetDefaultState) { SetDefaultState(); }
 
 // ===========================================================================
 // Cache invalidation: the only signal we get that the CPU changed GPU data

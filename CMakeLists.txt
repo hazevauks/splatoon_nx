@@ -102,7 +102,8 @@ add_library(splatnx_cemu_latte STATIC
     ${CEMU_LATTE_DIR}/Cafe/HW/Latte/LatteAddrLib/LatteAddrLib.cpp
     ${CEMU_LATTE_DIR}/Cafe/HW/Latte/LatteAddrLib/LatteAddrLib_Coord.cpp
     ${CEMU_LATTE_DIR}/glue/LatteTextureDetile.cpp
-    ${CEMU_LATTE_DIR}/glue/GX2SurfaceCalc.cpp)
+    ${CEMU_LATTE_DIR}/glue/GX2SurfaceCalc.cpp
+    ${CEMU_LATTE_DIR}/glue/GX2ContextState.cpp)
 splatnx_use_cemu_latte(splatnx_cemu_latte)
 
 # -----------------------------------------------------------------------------

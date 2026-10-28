@@ -60,6 +60,13 @@ void InitTextureRegs(uint8_t* texture);
 /// GX2CalcSurfaceSizeAndAlignment on a guest GX2Surface (tile mode, levels,
 /// swizzle stop level, sizes, pitch, mip offsets) with Cemu's AddrLib.
 void CalcSurfaceSizeAndAlignment(uint8_t* surface);
+
+/// GX2ContextState (0xA100 bytes): PM4 that enables register shadowing and
+/// loads the state's shadowed register areas (host-order dwords, at most
+/// kContextStateLoadDLCapacity / 4). Layout and lists: Cemu's GX2 port.
+inline constexpr uint32_t kContextStateSize = 0xA100, kContextStateLoadDLSizeOffset = 0x9804,
+                          kContextStateLoadDLOffset = 0x9E00, kContextStateLoadDLCapacity = 0x300;
+uint32_t BuildContextStateRestore(uint32_t state_addr, uint32_t* out);
 void TextureResourceWords(const uint8_t* texture, uint32_t out[7]);
 
 /// Cemu's compacted register state (1854 words, the .lsh format) for the

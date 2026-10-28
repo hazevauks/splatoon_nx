@@ -149,7 +149,29 @@ void Processor::RecordFetchLayout(uint32_t fetch_program, FetchLayout layout) {
 void Processor::SetRange(uint32_t base, std::span<const uint32_t> body) {
     if (body.empty()) return;
     const uint32_t first = base + W(body, 0);
-    for (size_t i = 1; i < body.size(); ++i) state_.SetReg(first + uint32_t(i - 1), W(body, i));
+    const bool shadow = context_control_ == 0x80000077;
+    for (size_t i = 1; i < body.size(); ++i) {
+        const uint32_t reg = (first + uint32_t(i - 1)) & 0xFFFF, value = W(body, i);
+        state_.SetReg(reg, value);
+        if (shadow && shadow_addr_[reg]) os::Mem().Write<uint32_t>(shadow_addr_[reg], value);
+    }
+}
+
+// IT_LOAD_*: area address, wait-for-idle, then (offset, count) pairs; the
+// registers of all pairs are packed one after the other in the area (Cemu's
+// LatteCP_itLoadReg).
+void Processor::LoadRange(uint32_t base, std::span<const uint32_t> body) {
+    if (body.size() < 2 || (body.size() & 1)) return;
+    auto& mem = os::Mem();
+    uint32_t shadow = W(body, 0);
+    for (size_t e = 2; e + 1 < body.size(); e += 2) {
+        uint32_t reg = base + W(body, e);
+        const uint32_t count = W(body, e + 1);
+        for (uint32_t k = 0; k < count; ++k, ++reg, shadow += 4) {
+            shadow_addr_[reg & 0xFFFF] = shadow;
+            state_.SetReg(reg, mem.Read<uint32_t>(shadow));
+        }
+    }
 }
 
 void Processor::Execute(std::span<const uint32_t> be_words, int depth) {
@@ -188,8 +210,18 @@ void Processor::Execute(std::span<const uint32_t> be_words, int depth) {
 void Processor::ExecType3(uint8_t opcode, std::span<const uint32_t> body, int depth) {
     auto& mem = os::Mem();
     switch (opcode) {
-    case kNop:
     case kContextControl:
+        if (!body.empty()) context_control_ = W(body, 0);
+        break;
+    case kLoadConfigReg: LoadRange(kConfigBase, body); break;
+    case kLoadContextReg: LoadRange(kContextBase, body); break;
+    case kLoadAluConst: LoadRange(kAluConstBase, body); break;
+    case kLoadBoolConst: LoadRange(kBoolConstBase, body); break;
+    case kLoadLoopConst: LoadRange(kLoopConstBase, body); break;
+    case kLoadResource: LoadRange(kResourceBase, body); break;
+    case kLoadSampler: LoadRange(kSamplerBase, body); break;
+
+    case kNop:
     case kSurfaceSync:
     case kEventWrite:
     case kWaitRegMem:
