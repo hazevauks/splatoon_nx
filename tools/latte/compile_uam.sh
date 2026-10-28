@@ -27,6 +27,7 @@ compile_one() {
 }
 export -f compile_one
 
+# xargs appends the file name after the fixed arguments: it arrives as $3.
 find "$in_dir" -name '*.glsl' -print0 |
-    xargs -0 -n 1 -P "$jobs" bash -c 'compile_one "$0" "$1" "$2"' _ "$out_dir" "$uam" |
+    xargs -0 -n 1 -P "$jobs" bash -c 'compile_one "$3" "$1" "$2"' _ "$out_dir" "$uam" |
     sort | uniq -c
