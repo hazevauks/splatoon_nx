@@ -249,8 +249,16 @@ Pendências:
   (ufBlock, uniform buffers, atributos crus, texturas) para desenhar.
 
 Shaders que o console não achar no cache ficam em
-`sdmc:/switch/splatoon_nx/harvest/*.lsh`; copie para o PC e rode o
-`latte_translate` nessa pasta (mesmo formato do cache do Cemu extraído).
+`sdmc:/switch/splatoon_nx/harvest/*.lsh`; copie para o PC, traduza e compile
+essa pasta como acima e empacote junto com o cache do Cemu (pares extras de
+pastas `meta dksh` no fim; a primeira entrada de cada hash vence):
+
+```bash
+./build-host/latte_translate gen-work/harvest1 gen-work/harvest1_glsl
+DEVKITPRO=/c/msys64/opt/devkitpro bash tools/latte/compile_uam.sh gen-work/harvest1_glsl gen-work/harvest1_dksh 8
+python tools/latte/pack_shader_cache.py gen-work/cemu/glsl_v2 gen-work/cemu/dksh_all gen-work/shadercache.bin \
+    gen-work/harvest1_glsl gen-work/harvest1_dksh
+```
 
 ## CI (GitHub Actions)
 
